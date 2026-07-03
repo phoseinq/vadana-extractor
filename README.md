@@ -1,7 +1,5 @@
 <div align="center">
 
-<img src="assets/banner.svg" alt="Vadana Extractor" width="720">
-
 <br />
 
 **Recover slides, whiteboard & a synced video from any Adobe Connect recording — IAU "Vadana" included.**
