@@ -1,9 +1,5 @@
 <div align="center">
 
-<img src="assets/banner.svg" alt="Vadana Extractor" width="720">
-
-<br />
-
 **بازیابیِ اسلاید، وایت‌برد و ویدیوی همگام از هر ضبطِ ادوبی کانکت — از جمله «وادانا»ی دانشگاه آزاد.**
 
 <br />
