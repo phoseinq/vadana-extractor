@@ -1,4 +1,3 @@
-<div align="center">
 <br />
 **Recover slides, whiteboard & a synced video from any Adobe Connect recording — IAU "Vadana" included.**
 
