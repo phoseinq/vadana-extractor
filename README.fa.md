@@ -1,6 +1,8 @@
 <div align="center">
 
-# 🎓 Vadana Extractor
+<img src="assets/banner.svg" alt="Vadana Extractor" width="720">
+
+<br />
 
 **بازیابیِ اسلاید، وایت‌برد و ویدیوی همگام از هر ضبطِ ادوبی کانکت — از جمله «وادانا»ی دانشگاه آزاد.**
 
@@ -10,7 +12,6 @@
 [![Release](https://img.shields.io/github/v/release/phoseinq/vadana-extractor?label=release&color=2CA5E0&logo=github&logoColor=white)](https://github.com/phoseinq/vadana-extractor/releases)
 [![Python](https://img.shields.io/badge/Python-3.11–3.13-3776AB?logo=python&logoColor=white)](https://python.org)
 [![Telegram](https://img.shields.io/badge/Telegram-bot-2CA5E0?logo=telegram&logoColor=white)](https://t.me/iau_archive_Bot)
-[![Adobe Connect](https://img.shields.io/badge/Adobe%20Connect-any%20host-FF0000?logo=adobe&logoColor=white)](https://www.adobe.com/products/adobeconnect.html)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 <br />
@@ -19,11 +20,25 @@
 
 [▶️ رباتِ زنده](https://t.me/iau_archive_Bot) · [گزارشِ باگ](https://github.com/phoseinq/vadana-extractor/issues) · [درخواستِ قابلیت](https://github.com/phoseinq/vadana-extractor/issues)
 
+</div>
+
 <br />
 
-<img src="assets/gui.png" alt="اپِ دسکتاپِ وادانا اکسترکتور" width="720">
+<div align="center">
 
-<img src="assets/bot.png" alt="ربات آرشیو وادانا" height="240"> <img src="assets/cli.png" alt="vadana CLI" height="240">
+<img src="assets/gui.png" alt="اپِ دسکتاپِ وادانا اکسترکتور" width="560">
+
+<sub><b>اپِ دسکتاپ</b> — ضبط را تحلیل کن، خروجی را انتخاب کن، استخراج</sub>
+
+<br />
+<br />
+
+<table>
+<tr>
+<td align="center"><img src="assets/bot.png" alt="ربات تلگرام" height="260"><br /><sub><b>رباتِ تلگرام</b></sub></td>
+<td align="center"><img src="assets/cli.png" alt="خط‌فرمان" height="260"><br /><sub><b>خط‌فرمانِ تعاملی</b></sub></td>
+</tr>
+</table>
 
 </div>
 
@@ -61,7 +76,7 @@
 git clone https://github.com/phoseinq/vadana-extractor
 cd vadana-extractor
 pip install -r requirements.txt
-python cli/vadana.py          # ویندوز: فقط روی vadana.bat دوبار کلیک کن
+python cli/vadana.py          # Windows: just double-click vadana.bat
 ```
 
 کاملاً راهنمایی‌شده است: لینکِ ضبط را بزن، خودش می‌گوید ضبط چه دارد (وایت‌برد / اسلاید / صدا)، بعد از منو یکی را انتخاب کن — **اسلاید PDF**، **وایت‌برد PDF**، **ویدیوی همگام**، یا **فقط صدا (m4a یا mp3)**. حلقه می‌زند، پس بدونِ اجرای دوباره می‌توانی چند خروجی — یا چند ضبط — بگیری. همه‌چیز در `out/` ذخیره می‌شود.
@@ -73,9 +88,9 @@ python cli/vadana.py          # ویندوز: فقط روی vadana.bat دوبا�
 <br />
 
 ```bash
-python cli/download_slides.py "https://<connect-host>/<id>/"   # فایل‌های اشتراکی
-python cli/make_video.py "<url>"                               # ویدیوی همگام (کلاسِ بی‌تصویر ← فایلِ ‎.m4a)
-python cli/make_video.py "<url>" --pages-only                  # فقط صفحه‌های تخته (PDF)
+python cli/download_slides.py "https://<connect-host>/<id>/"   # shared files
+python cli/make_video.py "<url>"                               # synced video (audio-only -> .m4a)
+python cli/make_video.py "<url>" --pages-only                  # board pages as a PDF
 ```
 </details>
 
@@ -114,7 +129,7 @@ curl -fsSL https://raw.githubusercontent.com/phoseinq/vadana-extractor/main/inst
 | `IRAN_PROXY` | پروکسیِ HTTP/SOCKS5، فقط روی سرورِ خارج؛ وگرنه خالی |
 | `ADMINS` | آی‌دیِ کاربرها (با کاما) که اجازهٔ ساختِ ویدیو دارند |
 | `STORAGE_CHANNEL` | آی‌دیِ چنلِ خصوصی برای کشِ فایل‌ها (ربات باید ادمین باشد) |
-| `ALLOW_VIDEO` | `۱` = ساختِ ویدیو برای همه؛ `۰` = فقط ادمین |
+| `ALLOW_VIDEO` | `1` = ساختِ ویدیو برای همه؛ `0` = فقط ادمین |
 | `AUDIO_DENOISE` | نویزگیریِ صدای ویدیو — یک زنجیرهٔ فیلترِ ffmpeg دلخواه، یا خالی برای خاموش‌کردن (پیش‌فرض روشن) |
 
 **دستورِ `vadana`:**
@@ -165,15 +180,15 @@ curl -fsSL https://raw.githubusercontent.com/phoseinq/vadana-extractor/main/inst
 وقتی تنها اسلاتِ ویدیوی مستر پر است، می‌تواند ساختِ سنگین را روی mTLS به یک **نودِ کارگرِ** دور بسپارد تا فایلِ کمتری در صف بماند. نود فقط CPU و ffmpeg است — پروکسیِ ایران و توکنِ تلگرام ندارد؛ مستر پکیجِ ضبط را همراهِ PDFهای اشتراکی در یک باندل می‌فرستد، نود رِندر می‌کند و MP4 را برمی‌گرداند. **پیش‌فرض خاموش — بدونِ نود، مستر دقیقاً مثلِ قبل خودش همه‌چیز را می‌سازد.**
 
 ```bash
-vadana node add mynode        # صدورِ گواهیِ نود + چاپِ یک باندلِ ثبت‌نام (آی‌پیِ مستر خودکار)
-vadana node status            # کدام نودها همین الان وصل‌اند (زنده)
+vadana node add mynode        # issue a node cert + print one enrollment bundle
+vadana node status            # which nodes are connected right now
 ```
 
 APIِ نود **خودکار** روشن می‌شود وقتی حداقل یک نود ثبت شده باشد (و با حذفِ آخرین نود خاموش). دستی: `vadana node on|off|auto`. سمتِ نود ریپوی جداست: **[vadana-node](https://github.com/phoseinq/vadana-node)** (worker + Docker، چند-ورکر با `--workers`).
 
 | متغیر | توضیح |
 | :-- | :-- |
-| `NODE_API_ENABLE` | override: `۱`/`۰` روشن/خاموشِ اجباری؛ خالی = auto (روشن وقتی ≥۱ نود) |
+| `NODE_API_ENABLE` | override: `1`/`0` روشن/خاموشِ اجباری؛ خالی = auto (روشن وقتی ≥۱ نود) |
 | `NODE_API_PORT` | پورتِ mTLS که نودها وصل می‌شوند (پیش‌فرض `8443`) |
 | `HEARTBEAT_TTL` | ثانیه‌هایی که یک نود از آخرین ping «زنده» حساب می‌شود (پیش‌فرض ۳۰) |
 | `CLAIM_TTL` | ثانیه تا وقتی کارِ تحویل‌نشده به حالتِ محلی برگردد (پیش‌فرض ۱۲۰۰) |
@@ -202,4 +217,12 @@ pytest
 
 <br />
 
-<div align="center"><sub>MIT · ساختهٔ <a href="https://github.com/phoseinq">phoseinq</a> · <a href="https://pvboy.dev">pvboy.dev</a></sub></div>
+---
+
+<div align="center">
+
+⭐ **اگر وقتت را ذخیره کرد، یک ستاره به ریپو بده.**
+
+<sub>MIT · ساختهٔ <a href="https://github.com/phoseinq">phoseinq</a> · <a href="https://pvboy.dev">pvboy.dev</a></sub>
+
+</div>

@@ -1,6 +1,8 @@
 <div align="center">
 
-# 🎓 Vadana Extractor
+<img src="assets/banner.svg" alt="Vadana Extractor" width="720">
+
+<br />
 
 **Recover slides, whiteboard & a synced video from any Adobe Connect recording — IAU "Vadana" included.**
 
@@ -10,7 +12,6 @@
 [![Release](https://img.shields.io/github/v/release/phoseinq/vadana-extractor?label=release&color=2CA5E0&logo=github&logoColor=white)](https://github.com/phoseinq/vadana-extractor/releases)
 [![Python](https://img.shields.io/badge/Python-3.11–3.13-3776AB?logo=python&logoColor=white)](https://python.org)
 [![Telegram](https://img.shields.io/badge/Telegram-bot-2CA5E0?logo=telegram&logoColor=white)](https://t.me/iau_archive_Bot)
-[![Adobe Connect](https://img.shields.io/badge/Adobe%20Connect-any%20host-FF0000?logo=adobe&logoColor=white)](https://www.adobe.com/products/adobeconnect.html)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 <br />
@@ -19,11 +20,25 @@
 
 [▶️ Try the live bot](https://t.me/iau_archive_Bot) · [Report a bug](https://github.com/phoseinq/vadana-extractor/issues) · [Request a feature](https://github.com/phoseinq/vadana-extractor/issues)
 
+</div>
+
 <br />
 
-<img src="assets/gui.png" alt="Vadana Extractor — desktop GUI" width="720">
+<div align="center">
 
-<img src="assets/bot.png" alt="Vadana archive bot" height="240"> <img src="assets/cli.png" alt="vadana CLI" height="240">
+<img src="assets/gui.png" alt="Vadana Extractor — desktop app" width="560">
+
+<sub><b>Desktop app</b> — analyze a recording, choose an output, extract</sub>
+
+<br />
+<br />
+
+<table>
+<tr>
+<td align="center"><img src="assets/bot.png" alt="Telegram bot" height="260"><br /><sub><b>Telegram bot</b></sub></td>
+<td align="center"><img src="assets/cli.png" alt="Interactive CLI" height="260"><br /><sub><b>Interactive CLI</b></sub></td>
+</tr>
+</table>
 
 </div>
 
@@ -163,8 +178,8 @@ Where to look: `bot/bot.py` (handlers, semaphores, live-progress poller), `vadan
 When the master's single video slot is busy, it can hand the heavy build to a remote **worker node** over mutually-authenticated TLS, so fewer jobs wait in the queue. The node is pure CPU + ffmpeg — no Iran proxy, no Telegram token; the master ships it the recording package plus the shared PDFs in one bundle, the node renders, and posts the mp4 back. **Off by default — with no node connected, the master builds everything itself, exactly as before.**
 
 ```bash
-vadana node add mynode        # issue a node cert + print one enrollment bundle (master IP auto-detected)
-vadana node status            # which nodes are connected right now (live)
+vadana node add mynode        # issue a node cert + print one enrollment bundle
+vadana node status            # which nodes are connected right now
 ```
 
 The node API turns **on automatically** once a node is registered (and off when the last one is removed). Force it with `vadana node on|off|auto`. The node side lives in its own repo: **[vadana-node](https://github.com/phoseinq/vadana-node)** (worker + Docker, multi-worker with `--workers`).
@@ -198,4 +213,12 @@ pytest
 
 <br />
 
-<div align="center"><sub>MIT · made by <a href="https://github.com/phoseinq">phoseinq</a> · <a href="https://pvboy.dev">pvboy.dev</a></sub></div>
+---
+
+<div align="center">
+
+⭐ **If this saved you time, consider starring the repo.**
+
+<sub>MIT · made by <a href="https://github.com/phoseinq">phoseinq</a> · <a href="https://pvboy.dev">pvboy.dev</a></sub>
+
+</div>
