@@ -63,6 +63,10 @@ def download_slides(client: ConnectClient, rec_id: str, out_dir: str, zf=None,
     try:
         xml = read_member(zf, "mainstream.xml")
     except KeyError:
+        # new-style packages (2026 summer term) ship raw FLV streams with no XML
+        # manifests at all — there is no shared-file list to read, not a broken zip
+        if any(n.endswith(".flv") for n in zf.namelist()):
+            return []
         raise RuntimeError("mainstream.xml missing from package (unexpected layout)")
 
     items = find_shared_files(xml)

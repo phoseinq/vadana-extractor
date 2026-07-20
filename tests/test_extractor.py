@@ -47,3 +47,17 @@ def test_rejects_html_login_page(make_client, package, tmp_path):
     client = make_client(content=b"<html>login</html>", ct="text/html")
     saved = download_slides(client, "rec", str(tmp_path), zf=package)
     assert saved == []                      # an HTML page = expired session, not a file
+
+
+def test_new_style_flv_only_package(fake_client, make_zip, tmp_path):
+    # 2026 summer-term packages ship raw FLVs with no XML manifests at all:
+    # no shared-file list to read -> empty result, not a crash
+    z = make_zip({"mainstream.flv": "x", "cameraVoip_0_3.flv": "x"})
+    assert download_slides(fake_client, "rec", str(tmp_path), zf=z) == []
+
+
+def test_truly_broken_package_still_raises(fake_client, make_zip, tmp_path):
+    import pytest as _pytest
+    z = make_zip({"random.txt": "x"})
+    with _pytest.raises(RuntimeError):
+        download_slides(fake_client, "rec", str(tmp_path), zf=z)

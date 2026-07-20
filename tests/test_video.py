@@ -20,3 +20,15 @@ def test_static_silent_screenshare_ok():
 
 def test_static_silent_empty_handled_elsewhere():
     assert not _static_silent([], None, False)
+
+
+def test_make_full_video_new_style_returns_none(tmp_path):
+    import io, zipfile
+    from vadana.video import make_full_video
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("mainstream.flv", "x")
+        z.writestr("cameraVoip_0_3.flv", "x")
+    buf.seek(0)
+    zf = zipfile.ZipFile(buf)
+    assert make_full_video(zf, str(tmp_path), str(tmp_path / "o.mp4")) is None
