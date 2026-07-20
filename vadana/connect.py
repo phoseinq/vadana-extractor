@@ -59,6 +59,37 @@ def parse_recording_url(url: str) -> Recording:
     token = parse_qs(u.query).get("session", [""])[0]
     return Recording(host=host, rec_id=rec_id, token=token)
 
+_EVENT_SCO_RE = re.compile(r"eventSco\s*=\s*['\"](\d+)['\"]")
+
+def pick_newest_archive_path(sco_contents_xml: str) -> str | None:
+    """From a sco-contents (filter-icon=archive) response, the url-path id of the
+    newest recording (highest sco-id), or None when the room has no recordings."""
+    best = None
+    for m in re.finditer(r"<sco[\s>][^>]*sco-id=\"(\d+)\"(.*?)</sco>", sco_contents_xml, re.S):
+        up = re.search(r"<url-path>/([^<>/]+)/</url-path>", m.group(2))
+        if up:
+            sid = int(m.group(1))
+            if best is None or sid > best[0]:
+                best = (sid, up.group(1))
+    return best[1] if best else None
+
+def resolve_room_recording(rec: Recording, proxy: str | None = None) -> str | None:
+    """Some links (IAU summer-term) point at the meeting *room* — an uppercase
+    urlPath like /VDNS.../ whose offline zip is just room state, not a recording.
+    Read the room page's eventSco and ask the server for the room's newest archive
+    child; returns that recording's url-path id, or None if this isn't a room."""
+    c = ConnectClient(rec.host, rec.token, proxy=proxy)
+    try:
+        page = c.get(f"/{rec.rec_id}/?proto=true", timeout=60).text
+        m = _EVENT_SCO_RE.search(page)
+        if not m:
+            return None
+        xml = c.get(f"/api/xml?action=sco-contents&sco-id={m.group(1)}&filter-icon=archive",
+                    timeout=60).text
+        return pick_newest_archive_path(xml)
+    except Exception:
+        return None
+
 class ConnectClient:
     """Thin authenticated HTTP client for one Adobe Connect host."""
 

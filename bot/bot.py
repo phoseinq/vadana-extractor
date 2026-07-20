@@ -31,7 +31,8 @@ from bot import config, node_ca, db, panel
 from bot.nodes import NodeRegistry, should_offload, resolve_enabled
 from bot.node_api import start_node_api
 from bot.offload_bundle import build_job_bundle
-from vadana.connect import parse_recording_url, ConnectClient, Recording, is_valid_recording
+from vadana.connect import (parse_recording_url, ConnectClient, Recording,
+                            is_valid_recording, resolve_room_recording)
 from vadana.slides import download_slides, category_of
 from vadana import audio as audio_mod
 from vadana import video as video_mod
@@ -426,12 +427,15 @@ async def _archive(path, thumb=None, uid=None, link=None):
         if link:
             caption += f"\n🔗 {html.escape(link)}"
     th = FSInputFile(thumb) if thumb and os.path.exists(thumb) else None
+    # big class videos (100MB+) need far longer than aiogram's default request
+    # timeout to reach Telegram; without this the job dies at the very last step
     if os.path.splitext(path)[1].lower() in VIDEO_EXTS:
         msg = await bot.send_video(config.STORAGE_CHANNEL, FSInputFile(path), caption=caption,
-                                   parse_mode="HTML", supports_streaming=True, thumbnail=th)
+                                   parse_mode="HTML", supports_streaming=True, thumbnail=th,
+                                   request_timeout=1800)
         return msg.video.file_id, True
     msg = await bot.send_document(config.STORAGE_CHANNEL, FSInputFile(path), caption=caption,
-                                  parse_mode="HTML", thumbnail=th)
+                                  parse_mode="HTML", thumbnail=th, request_timeout=1800)
     return msg.document.file_id, False
 
 async def _send_fid(m, fid, is_video, caption, markup=None) -> bool:
@@ -651,6 +655,14 @@ async def _run_job(m, rec, mode, uid):
     _BYTES[uid] = {"dl": 0, "ul": 0}
     log.info("job start: uid=%s mode=%s rec=%s", uid, mode, rec.rec_id)
     try:
+        # an uppercase id is a meeting-room link (IAU summer term), not a recording;
+        # swap in the room's newest recording so the normal pipeline (and its cache,
+        # keyed by the real rec_id) just works. Lowercase links skip this entirely.
+        if re.search(r"[A-Z]", rec.rec_id):
+            rid = await asyncio.to_thread(resolve_room_recording, rec, config.IRAN_PROXY)
+            if rid and rid != rec.rec_id:
+                log.info("room link resolved: %s -> %s", rec.rec_id, rid)
+                rec = Recording(host=rec.host, rec_id=rid, token=rec.token)
         if mode == "video":
             await do_video(m, rec, uid)
         elif mode == "wb":
@@ -903,12 +915,12 @@ async def do_video(m, rec, uid):
     work = os.path.join(config.WORK_DIR, f"{rec.rec_id}_video")
     tmp_out = os.path.join(work, "out.mp4")
     thumb = os.path.join(work, "thumb.jpg")
-    node_mp4 = None
+    node_mp4, result, zf = None, None, None
     try:
         if REG is not None and should_offload(VIDEO_SEM.locked(), REG):
             node_mp4 = await _offload_video(rec, prog, stop)
         if node_mp4:
-            tmp_out = node_mp4
+            tmp_out = result = node_mp4
         elif not stop.is_set():
             if VIDEO_SEM.locked():
                 prog.queued = True
@@ -935,6 +947,8 @@ async def do_video(m, rec, uid):
                                                      lambda s, p: prog.set(STAGE_MEDIA.get(s, s), 52 + p * 0.45))
         stop.set(); await poller
         if result is None:
+            if zf is None:      # cancelled before the local build even opened the package
+                return
             # no visual content -> extract the lecture audio once (kept in the cache so
             # it survives this job's cleanup) and let the user pick the format to send.
             os.makedirs(config.CACHE_DIR, exist_ok=True)
