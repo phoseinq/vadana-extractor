@@ -4,6 +4,8 @@ import os
 import re
 import subprocess
 
+from .audio import repair_clock
+
 _STREAM_RE = re.compile(
     r"<startTime><!\[CDATA\[(\d+)\]\]></startTime>\s*"
     r"<streamId><!\[CDATA\[[^\]]*\]\]></streamId>\s*"
@@ -39,10 +41,11 @@ def build_master_audio(zf, streams, workdir, out_path, min_bytes=50_000) -> str 
             continue
         if len(data) < min_bytes:
             continue
+        data, lead, _ = repair_clock(data)
         p = os.path.join(workdir, os.path.basename(flv))
         with open(p, "wb") as f:
             f.write(data)
-        auds.append((p, s["start_ms"]))
+        auds.append((p, s["start_ms"] + lead))
     if not auds:
         return None
 

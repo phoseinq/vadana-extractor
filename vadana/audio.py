@@ -23,6 +23,53 @@ def main_audio_segments(zf: zipfile.ZipFile, min_bytes: int = 100_000) -> list[s
             and i.file_size >= min_bytes]
     return sorted(segs, key=_seg_key)
 
+_NELLY_RATE = {4: 16000, 5: 8000}
+_FLV_RATE = (5512, 11025, 22050, 44100)
+
+def _packet_ms(body) -> float:
+    """Real play time of one Nellymoser packet (64-byte blocks of 256 samples); 0 = unknown."""
+    if len(body) < 65:
+        return 0.0
+    fmt = body[0] >> 4
+    if fmt not in (4, 5, 6):
+        return 0.0
+    rate = _NELLY_RATE.get(fmt) or _FLV_RATE[(body[0] >> 2) & 3]
+    return (len(body) - 1) // 64 * 256_000 / rate
+
+def repair_clock(data: bytes) -> tuple[bytes, int, float]:
+    """Re-stamp an FLV whose clock froze while it was being recorded.
+
+    Connect sometimes writes every audio packet with the same timestamp, so ffmpeg
+    drops the whole lecture as "0 seconds". The packets themselves are intact and
+    their length gives the true time. Returns (data, lead_ms, audio_seconds);
+    a healthy file comes back untouched with lead_ms 0 and audio_seconds 0.
+    """
+    if data[:3] != b"FLV":
+        return data, 0, 0.0
+    tags, pos = [], int.from_bytes(data[5:9], "big") + 4
+    while pos + 11 <= len(data):
+        size = int.from_bytes(data[pos + 1:pos + 4], "big")
+        if pos + 11 + size > len(data):
+            break
+        ts = int.from_bytes(data[pos + 4:pos + 7], "big") | data[pos + 7] << 24
+        ms = _packet_ms(data[pos + 11:pos + 11 + size]) if data[pos] == 8 else 0.0
+        tags.append((pos, ts, ms))
+        pos += 11 + size + 4
+    voiced = [(ts, ms) for _, ts, ms in tags if ms]
+    if not voiced:
+        return data, 0, 0.0
+    total = sum(ms for _, ms in voiced)
+    if total < 1.5 * (voiced[-1][0] - voiced[0][0]) + 5000:
+        return data, 0, 0.0
+    out, clock = bytearray(data), 0.0
+    for p, ts, ms in tags:
+        clock = max(clock, ts)
+        t = int(clock)
+        out[p + 4:p + 7] = (t & 0xFFFFFF).to_bytes(3, "big")
+        out[p + 7] = t >> 24 & 0xFF
+        clock += ms
+    return bytes(out), voiced[0][0], total / 1000
+
 def _xml_total_seconds(zf, flv_names) -> float:
     """Total audio duration from the cameraVoip XML metadata (FLV ffprobe says N/A)."""
     total = 0.0
@@ -46,7 +93,7 @@ def extract_audio(zf: zipfile.ZipFile, workdir: str, out_path: str, progress=Non
     for s in segs:
         p = os.path.join(workdir, os.path.basename(s))
         with open(p, "wb") as f:
-            f.write(zf.read(s))
+            f.write(repair_clock(zf.read(s))[0])
         local.append(p)
     total = _xml_total_seconds(zf, segs)
 
