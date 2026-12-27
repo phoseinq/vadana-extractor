@@ -51,7 +51,7 @@ def main():
         pdfs = download_slides(client, rec_id, os.path.join(work, "pdfs"), zf, exts={".pdf"}) or None
 
     print("[*] parsing whiteboard ...")
-    wb = wb_mod.load_from_package(zf)
+    wb = wb_mod.load_from_package(zf, fit=False)
     print(f"[*] {len(wb.pages)} page(s), {len(wb.events)} events, "
           f"~{wb.duration_ms/60000:.1f} min")
 
@@ -61,7 +61,7 @@ def main():
             return
         out = args.out or os.path.join(out_dir, f"{rec_id}_whiteboard.pdf")
         os.makedirs(out_dir, exist_ok=True)
-        imgs = wb_mod.render_final_pages(wb, args.scale, wb_mod.pdf_backgrounds(pdfs, wb.pages))
+        imgs = wb_mod.render_final_pages(wb, args.scale, wb_mod.attach_documents(wb, pdfs))
         wb_mod.save_pdf(imgs, out)
         print(f"[+] {len(imgs)} pages -> {out}")
         return

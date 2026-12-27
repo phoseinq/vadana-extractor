@@ -113,6 +113,8 @@ def _vcodec_args() -> list:
         return ["-c:v", "h264_amf", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22", "-quality", "quality"]
     return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "26"]
 
+KEEP_CANVASES = 6
+
 def _blank(scale):
     return Image.new("RGB", (NATIVE_W * scale, NATIVE_H * scale), "white")
 
@@ -135,29 +137,41 @@ def build_frames(wb: Whiteboard, frames_dir: str, scale: int = 2,
     (annotated-document recordings); a page with no background stays white.
     progress(done, total) is called as events are processed (for a progress bar)."""
     os.makedirs(frames_dir, exist_ok=True)
-    W, H = NATIVE_W * scale, NATIVE_H * scale
     interval = 1000.0 / max_fps
-    backgrounds = backgrounds or {}
+    backgrounds = {} if backgrounds is None else backgrounds
+
+    def dims(page):
+        w, h = wb.size(page)
+        return round(w * scale), round(h * scale)
 
     def fresh(page):
-        bg = backgrounds.get(page)
-        return bg.convert("RGB").resize((W, H), Image.LANCZOS) if bg is not None else _blank(scale)
+        if page not in page_blank:
+            bg = backgrounds.get(page)
+            page_blank[page] = (bg.convert("RGB").resize(dims(page), Image.LANCZOS)
+                                if bg is not None else None)
+        clean = page_blank[page]
+        return clean.copy() if clean is not None else Image.new("RGB", dims(page), "white")
 
+    page_blank: dict = {}          # the document page under the ink, kept for erasing
     page_canvas: dict[int, Image.Image] = {}
     page_shapes: dict[int, dict] = {}
     page_draw: dict[int, ImageDraw.ImageDraw] = {}
 
     def ensure(page):
+        page_shapes.setdefault(page, {})
         if page not in page_canvas:
-            page_canvas[page] = fresh(page)
-            page_draw[page] = ImageDraw.Draw(page_canvas[page])
-            page_shapes[page] = {}
+            if len(page_canvas) >= KEEP_CANVASES:      # a page is ~25 MB; redraw it if it returns
+                old = next(iter(page_canvas))
+                del page_canvas[old], page_draw[old], page_blank[old]
+            repaint(page)
+        else:
+            page_canvas[page] = page_canvas.pop(page)  # most recently used goes last
 
     def repaint(page):
         page_canvas[page] = fresh(page)
         page_draw[page] = ImageDraw.Draw(page_canvas[page])
         for s in sorted(page_shapes[page].values(), key=lambda s: s.depth):
-            wb_mod.draw_shape(page_draw[page], s, scale, W, H)
+            wb_mod.draw_shape(page_draw[page], s, scale, *dims(page))
 
     frames: list[tuple[float, str]] = []
     idx = 0
@@ -209,7 +223,7 @@ def build_frames(wb: Whiteboard, frames_dir: str, scale: int = 2,
                         repaint(page)
                     else:
                         page_shapes[page][sid] = shape
-                        wb_mod.draw_shape(page_draw[page], shape, scale, W, H)
+                        wb_mod.draw_shape(page_draw[page], shape, scale, *dims(page))
                     if page == displayed and t - last_emit >= interval:
                         emit(t, page)
                         last_emit = t
@@ -228,7 +242,7 @@ def build_frames(wb: Whiteboard, frames_dir: str, scale: int = 2,
                 repaint(page)
             else:
                 page_shapes[page][sid] = shape
-                wb_mod.draw_shape(page_draw[page], shape, scale, W, H)
+                wb_mod.draw_shape(page_draw[page], shape, scale, *dims(page))
             current_page = page
             if t - last_emit >= interval:
                 emit(t, page)
@@ -428,7 +442,7 @@ def make_full_video(zf, work_dir, out_path, scale: int = 2, max_fps: float = 4.0
         return None
     streams = tl.parse_streams(idx)
     shares = [s for s in streams if s["type"] == "screenshare"]
-    wb = wb_mod.load_from_package(zf)
+    wb = wb_mod.load_from_package(zf, fit=False)
     pdf_nav = wb_mod.load_pdf_content(zf)
     if not wb.pages and not shares and not (pdf_nav and pdf_paths):
         return None
@@ -449,23 +463,14 @@ def make_full_video(zf, work_dir, out_path, scale: int = 2, max_fps: float = 4.0
         # Drive the on-screen page from it so every page the prof showed appears (no
         # blank start, no stuck page), with the strokes drawn on the right page.
         if pdf_nav and pdf_paths:
-            fidx = wb.pages[0][0] if isinstance(wb.pages[0], tuple) else 0
-            nav = [(t, (fidx, p)) for t, p in pdf_nav]
-            if nav and nav[0][0] > 0:
-                nav.insert(0, (0, nav[0][1]))   # doc is on screen from the start; show its first page from t=0
-            wb.nav = nav
-        view_keys = sorted(set(wb.pages) | {pk for _, pk in wb.nav})
-        backgrounds = wb_mod.pdf_backgrounds(pdf_paths, view_keys)
-        content_aspect = None
-        if backgrounds:
-            b0 = next(iter(backgrounds.values()))
-            content_aspect = b0.width / b0.height
+            wb.add_document_nav(pdf_nav)
+        backgrounds = wb_mod.attach_documents(wb, pdf_paths, {pk for _, pk in wb.nav})
         raw = build_frames(wb, os.path.join(work_dir, "frames"), scale=RENDER_SCALE, max_fps=max_fps,
                            progress=lambda i, n: rep("render", 22 + int(28 * i / max(1, n))),
                            backgrounds=backgrounds)
         sheet_dir = os.path.join(work_dir, "wb16")
         os.makedirs(sheet_dir, exist_ok=True)
-        jobs = [(p, os.path.join(sheet_dir, f"{i:06d}.png"), content_aspect, OUT_W, OUT_H)
+        jobs = [(p, os.path.join(sheet_dir, f"{i:06d}.png"), None, OUT_W, OUT_H)
                 for i, (t, p) in enumerate(raw)]
         outs = _pmap(_wb16_fit, jobs, RENDER_WORKERS)
         wb_frames = [(raw[i][0], outs[i]) for i in range(len(raw))]

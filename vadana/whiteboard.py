@@ -9,7 +9,13 @@ from dataclasses import dataclass, field
 
 from PIL import Image, ImageDraw, ImageFont
 
+from .ink import refine
+
 NATIVE_W, NATIVE_H = 800, 600
+# Strokes over a shared document are stored in that document's own page points, so the
+# page size decides where they land. Common sizes, for when the PDF itself is not at hand.
+SMALL_DOCS = ((362.8, 272.1), (453.5, 255.1))                       # LaTeX beamer 4:3, 16:9
+LARGE_DOCS = ((960, 540), (841.9, 595.3), (595.3, 841.9), (612, 792), (1280, 720))
 STROKE_WIDTH_MUL = 1.0
 FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
@@ -30,6 +36,7 @@ _PAGE_RE = re.compile(r"<String><!\[CDATA\[set_WB_So_(\d+)\]\]>")
 _PT_RE = re.compile(r"<x><!\[CDATA\[([^\]]*)\]\]></x>\s*<y><!\[CDATA\[([^\]]*)\]\]></y>")
 _CURPAGE_RE = re.compile(r"<name><!\[CDATA\[currentPage\]\]></name>\s*<newValue><!\[CDATA\[(\d+)\]\]></newValue>")
 _TPGNUM_RE = re.compile(r"tPgNum-(\d+)")
+_REG_RE = re.compile(r"<soName><!\[CDATA\[[^\]]*?/(\d+)_(WB|pdfContent)\w*\]\]>")
 _PTR_CHANGE_RE = re.compile(r"<name><!\[CDATA\[([^\]]+)\]\]></name>\s*<newValue><!\[CDATA\[([^\]]*)\]\]>")
 
 @dataclass
@@ -44,12 +51,40 @@ class Shape:
     y: float = 0.0
     lines: list = field(default_factory=list)
     size: int = 21
+    fill: tuple | None = None
+    alpha: float = 1.0
 
 @dataclass
 class Whiteboard:
     final: dict
     events: list
     nav: list = field(default_factory=list)
+    canvas: dict = field(default_factory=dict)   # board id -> (width, height), height always NATIVE_H
+    docs: set = field(default_factory=set)       # board ids that annotate a shared document
+    shown: list = field(default_factory=list)    # [(time_ms, board id on screen)]
+
+    def size(self, page) -> tuple[float, float]:
+        key = page[0] if isinstance(page, tuple) else page
+        return self.canvas.get(key, (NATIVE_W, NATIVE_H))
+
+    def board_at(self, t_ms: int) -> int:
+        """Board on screen at t_ms. A document opened just before its annotation layer
+        counts as that layer, so the page and the strokes on it share one key."""
+        i = max((i for i, (t, _) in enumerate(self.shown) if t <= t_ms), default=0)
+        if not self.shown:
+            return 0
+        after = self.shown[i + 1][1] if i + 1 < len(self.shown) else None
+        annotated = {p[0] for p in self.final}
+        cur = self.shown[i][1]
+        return after if cur not in annotated and after in annotated and after in self.docs else cur
+
+    def add_document_nav(self, pdf_nav) -> None:
+        """Merge the shared document's page flips into nav: they are denser than the
+        board's own list and start before the first stroke."""
+        flips = [(t, (self.board_at(t), p)) for t, p in pdf_nav]
+        self.nav = sorted(self.nav + [f for f in flips if f[1][0] in self.docs], key=lambda e: e[0])
+        if self.nav and self.nav[0][0] > 0:
+            self.nav.insert(0, (0, self.nav[0][1]))
 
     @property
     def pages(self) -> list[int]:
@@ -73,6 +108,33 @@ def _color(dec) -> tuple:
         return (0, 0, 0)
     return ((c >> 16) & 255, (c >> 8) & 255, c & 255)
 
+def _figure(kind: str, nv: str, s: Shape, w: float, h: float) -> Shape:
+    """A line, rectangle or ellipse as a plain outline, so it scales and draws like ink."""
+    def at(fx, fy):
+        return (s.x + fx * w, s.y + fy * h)
+
+    s.width = max(1, min(30, int(_num(nv, "strokeWeight", 2))))
+    s.alpha = _num(nv, "alpha", 1.0)
+    s.color = _color(_num(nv, "strokeCol"))
+    if kind == "line":
+        base = at(_num(nv, "basePercentX"), _num(nv, "basePercentY"))
+        head = at(_num(nv, "headPercentX", 1), _num(nv, "headPercentY", 1))
+        s.pts = [base, head]
+        if re.search(r"<arrows><!\[CDATA\[>", nv):
+            back = math.atan2(base[1] - head[1], base[0] - head[0])
+            for turn in (0.45, -0.45):
+                s.pts += [(head[0] + 10 * math.cos(back + turn), head[1] + 10 * math.sin(back + turn)), head]
+        return s
+    if kind == "rectangle":
+        s.pts = [at(0, 0), at(1, 0), at(1, 1), at(0, 1), at(0, 0)]
+    else:
+        turn = [2 * math.pi * i / 72 for i in range(73)]
+        s.pts = [at(0.5 + 0.5 * math.cos(a), 0.5 + 0.5 * math.sin(a)) for a in turn]
+    fill = _num(nv, "fillCol", -1)
+    if 0 <= fill <= 0xFFFFFF:                    # larger values mean "no fill"
+        s.fill = _color(fill)
+    return s
+
 def _parse_shape(nv: str, t: int) -> Shape | None:
     tm = re.search(r"<type><!\[CDATA\[([^\]]*)\]\]>", nv)
     if not tm:
@@ -83,14 +145,17 @@ def _parse_shape(nv: str, t: int) -> Shape | None:
     bw, bh = _num(no_pts, "width"), _num(no_pts, "height")
     depth = int(_num(nv, "depth"))
 
-    if kind == "pencil":
+    if kind in ("line", "rectangle", "ellipse"):
+        return _figure(kind, nv, Shape("figure", depth, t, x=bx, y=by), bw, bh)
+    if kind in ("pencil", "pen", "newpencil"):
         block = re.search(r"<pts>(.*?)</pts>", nv, re.S)
         rel = _PT_RE.findall(block.group(1)) if block else []
         pts = [(bx + float(rx) * bw, by + float(ry) * bh) for rx, ry in rel]
         sc = re.search(r"<strokeCol><!\[CDATA\[([^\]]*)\]\]>", nv)
         return Shape("pencil", depth, t, pts=pts,
                      color=_color(sc.group(1)) if sc else (0, 0, 0),
-                     width=max(1, min(30, int(_num(nv, "strokeWeight", 2) * 1))))
+                     width=max(1, min(30, int(_num(nv, "strokeWeight", 2) * 1))),
+                     alpha=_num(nv, "alpha", 1.0))
     raw_m = (re.search(r"<htmlText><!\[CDATA\[(.*?)\]\]></htmlText>", nv, re.S)
              or re.search(r"<text><!\[CDATA\[(.*?)\]\]></text>", nv, re.S))
     raw = raw_m.group(1) if raw_m else ""
@@ -102,6 +167,108 @@ def _parse_shape(nv: str, t: int) -> Shape | None:
     return Shape("text", depth, t, x=bx, y=by, lines=lines,
                  color=tuple(int(cm.group(1)[i:i + 2], 16) for i in (0, 2, 4)) if cm else (0, 0, 0),
                  size=int(szm.group(1)) if szm else 21)
+
+def _merge(parts) -> Whiteboard:
+    out = Whiteboard(final={}, events=[])
+    for wb in parts:
+        out.final.update({p: s for p, s in wb.final.items() if s})
+        out.events += wb.events
+        out.nav += wb.nav
+        out.docs |= wb.docs
+        out.shown += wb.shown
+    for seq in (out.events, out.nav, out.shown):
+        seq.sort(key=lambda e: e[0])
+    return out
+
+def parse_boards(ftcontent_xml: str, pod: int = 0) -> Whiteboard:
+    """Like parse(), but pages are (board id, page). One pod shows several boards and
+    documents in turn and each numbers its pages from 0; the soName of the latest
+    registration says which one the messages belong to."""
+    final: dict = {}
+    events: list = []
+    nav: list = []
+    shown: list = []
+    docs: set = set()
+    board, pdf = pod * 1000, None
+    for t_str, body in _MSG_RE.findall(ftcontent_xml):
+        t = int(t_str)
+        if "__registerSo__" in body:
+            reg = _REG_RE.search(body)
+            if not reg:
+                continue
+            ident = pod * 1000 + int(reg.group(1))
+            if reg.group(2) == "pdfContent":
+                pdf = ident
+                shown.append((t, ident))
+                docs.add(ident)
+            else:
+                if ident != board:
+                    if pdf is not None:
+                        docs.add(ident)
+                    pdf = None
+                board = ident
+                if not shown or shown[-1][1] != ident:
+                    shown.append((t, ident))
+            continue
+        cp = _CURPAGE_RE.search(body)
+        if cp:
+            nav.append((t, (board, int(cp.group(1)))))
+        pg = _PAGE_RE.search(body)
+        if not pg:
+            continue
+        page = (board, int(pg.group(1)))
+        shapes = final.setdefault(page, {})
+        for code, sid, nv in _CHANGE_RE.findall(body):
+            if code == "delete":
+                shapes.pop(sid, None)
+                events.append((t, page, sid, None))
+            elif "<type>" in nv:
+                shape = _parse_shape(nv, t)
+                if shape:
+                    shapes[sid] = shape
+                    events.append((t, page, sid, shape))
+    return Whiteboard(final=final, events=events, nav=nav, docs=docs, shown=shown)
+
+def extents(wb: Whiteboard) -> dict:
+    """Board id -> the largest x and y any stroke reaches, in stored units."""
+    out: dict = {}
+    for _, (board, _), _, s in wb.events:
+        if s and s.pts:
+            x, y = out.get(board, (0.0, 0.0))
+            out[board] = (max(x, max(p[0] for p in s.pts)), max(y, max(p[1] for p in s.pts)))
+    return out
+
+def _fits(ext, size, slack: float = 1.02) -> bool:
+    return ext[0] <= size[0] * slack and ext[1] <= size[1] * slack
+
+def guess_page_size(ext, is_doc: bool) -> tuple[float, float]:
+    """Page size a board was written on, judged by how far its strokes reach."""
+    if _fits(ext, (NATIVE_W, NATIVE_H), 1.01):
+        if is_doc:
+            for size in SMALL_DOCS:
+                if _fits(ext, size) and max(ext[0] / size[0], ext[1] / size[1]) > 0.75:
+                    return size
+        return (NATIVE_W, NATIVE_H)
+    for size in LARGE_DOCS:
+        if _fits(ext, size):
+            return size
+    return (max(ext[0] * 1.02, NATIVE_W), max(ext[1] * 1.02, NATIVE_H))
+
+def fit_canvas(wb: Whiteboard, sizes: dict | None = None) -> Whiteboard:
+    """Scale every board so its page is NATIVE_H high. sizes: board id -> known page size."""
+    known, ext = sizes or {}, extents(wb)
+    scale = {}
+    for board in {p[0] for p in wb.final} | {p[0] for _, p in wb.nav} | set(known):
+        w, h = known.get(board) or guess_page_size(ext.get(board, (0, 0)), board in wb.docs)
+        scale[board] = NATIVE_H / h
+        wb.canvas[board] = (w * NATIVE_H / h, NATIVE_H)
+    for _, (board, _), _, s in wb.events:
+        if s is None:
+            continue
+        k = scale.get(board, 1.0)
+        s.pts = [(x * k, y * k) for x, y in (refine(s.pts) if s.kind == "pencil" else s.pts)]
+        s.x, s.y, s.size, s.width = s.x * k, s.y * k, s.size * k, s.width * k
+    return wb
 
 def parse(ftcontent_xml: str) -> Whiteboard:
     final: dict = {}
@@ -139,9 +306,10 @@ def _font(size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.load_default()
 
 def _clamp(v: float, hi: int, scale: int):
+    """Pixel position; off-page points stay off-page so the canvas crops them cleanly."""
     if not math.isfinite(v):
         return None
-    return int(max(0, min(hi, v * scale)))
+    return int(max(-hi, min(2 * hi, v * scale)))
 
 def _smooth(pts, steps: int = 6):
     """Catmull-Rom spline through pts -> a denser, smoother polyline so sparse
@@ -163,7 +331,9 @@ def _smooth(pts, steps: int = 6):
 
 def draw_shape(dr: ImageDraw.ImageDraw, s: Shape, scale: int, W: int, H: int) -> None:
     """Draw a single shape onto an existing canvas (used by both still and video)."""
-    if s.kind == "pencil" and s.pts:
+    if s.alpha < 0.1:
+        return
+    if s.kind in ("pencil", "figure") and s.pts:
         pts = []
         for nx, ny in s.pts:
             cx, cy = _clamp(nx, W, scale), _clamp(ny, H, scale)
@@ -173,11 +343,13 @@ def draw_shape(dr: ImageDraw.ImageDraw, s: Shape, scale: int, W: int, H: int) ->
                 pts.append((cx, cy))
         w = max(2, int(round(s.width * scale * STROKE_WIDTH_MUL)))
         r = max(1, w // 2)
+        if s.fill is not None and len(pts) > 2:
+            dr.polygon(pts, fill=s.fill)
         if len(pts) == 1:
             x, y = pts[0]
             dr.ellipse([x - r, y - r, x + r, y + r], fill=s.color)
         else:
-            dr.line(_smooth(pts), fill=s.color, width=w, joint="curve")
+            dr.line(_smooth(pts) if s.kind == "pencil" else pts, fill=s.color, width=w, joint="curve")
             for x, y in (pts[0], pts[-1]):
                 dr.ellipse([x - r, y - r, x + r, y + r], fill=s.color)
     elif s.kind == "text":
@@ -195,14 +367,12 @@ def draw_shape(dr: ImageDraw.ImageDraw, s: Shape, scale: int, W: int, H: int) ->
             y += lh
 
 def render_page(shapes, scale: int = 2, label: str | None = None, ss: int = 2,
-                bg: Image.Image | None = None) -> Image.Image:
+                bg: Image.Image | None = None, size=(NATIVE_W, NATIVE_H)) -> Image.Image:
     """Render one page. Supersampled (ss x) then downscaled -> anti-aliased strokes.
     bg: the shared-PDF page image to draw the strokes over (the professor annotated
     it); None -> a white board."""
-    W, H = NATIVE_W * scale, NATIVE_H * scale
-    aspect = None
+    W, H = round(size[0] * scale), round(size[1] * scale)
     if bg is not None:
-        aspect = bg.width / bg.height
         im = bg.convert("RGB").resize((W * ss, H * ss), Image.LANCZOS)
     else:
         im = Image.new("RGB", (W * ss, H * ss), "white")
@@ -211,17 +381,19 @@ def render_page(shapes, scale: int = 2, label: str | None = None, ss: int = 2,
         draw_shape(dr, s, scale * ss, W * ss, H * ss)
     if ss != 1:
         im = im.resize((W, H), Image.LANCZOS)
-    if aspect:
-        im = im.resize((round(H * aspect), H), Image.LANCZOS)
     if label:
         ImageDraw.Draw(im).text((8, 8), label, fill=(210, 210, 210), font=_font(20))
     return im
 
-def render_final_pages(wb: Whiteboard, scale: int = 2, backgrounds: dict | None = None,
-                       ss: int = 3) -> list[Image.Image]:
-    backgrounds = backgrounds or {}
-    return [render_page(list(wb.final[p].values()), scale, f"page {i + 1}", ss=ss, bg=backgrounds.get(p))
-            for i, p in enumerate(wb.pages)]
+def iter_final_pages(wb: Whiteboard, scale: int = 2, backgrounds=None, ss: int = 2):
+    """Final pages one at a time: a single page can take 50 MB."""
+    backgrounds = {} if backgrounds is None else backgrounds
+    return (render_page(list(wb.final[p].values()), scale, f"page {i + 1}", ss=ss, bg=backgrounds.get(p),
+                        size=wb.size(p))
+            for i, p in enumerate(wb.pages))
+
+def render_final_pages(wb: Whiteboard, scale: int = 2, backgrounds=None, ss: int = 2) -> list[Image.Image]:
+    return list(iter_final_pages(wb, scale, backgrounds, ss))
 
 def pdf_backgrounds(pdf_paths, page_keys) -> dict:
     """Map whiteboard page keys 1:1 onto the pages of whichever shared PDF has the
@@ -257,7 +429,59 @@ def pdf_backgrounds(pdf_paths, page_keys) -> dict:
             doc.close()
     return {}
 
-def save_pdf(images: list[Image.Image], path: str) -> None:
+class DocumentPages:
+    """{(board, page): PDF page image}, rendered on request so a long document does not
+    sit in memory. Rendered at the height the video needs, so its text stays sharp."""
+
+    def __init__(self, height: int = NATIVE_H * 4):
+        self.docs: dict = {}
+        self.height = height
+
+    def __len__(self):
+        return len(self.docs)
+
+    def get(self, key, default=None):
+        doc = self.docs.get(key[0])
+        if doc is None or not 0 <= key[1] < doc.page_count:
+            return default
+        import fitz
+        page = doc[key[1]]
+        zoom = self.height / page.rect.height
+        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+        return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+
+def attach_documents(wb: Whiteboard, pdf_paths, extra_pages=()) -> DocumentPages:
+    """Find the shared PDF behind each annotated board, scale the strokes to its real page
+    size, and return the page images. Boards with no matching PDF stay white.
+
+    ponytail: several PDFs can fit one board (same slide size, enough pages); the one with
+    the fewest spare pages wins. Matching by file name would need the share-pod metadata."""
+    ext, sizes, backgrounds = extents(wb), {}, DocumentPages()
+    keys = set(wb.pages) | set(extra_pages)
+    try:
+        import fitz
+    except ImportError:
+        pdf_paths = None
+    docs = []
+    for path in dict.fromkeys(pdf_paths or []):
+        try:
+            docs.append(fitz.open(path))
+        except Exception:
+            continue
+    for board in {b for b, _ in keys} & wb.docs:
+        nums = sorted(n for b, n in keys if b == board)
+        fits = [d for d in docs if nums[-1] < d.page_count
+                and _fits(ext.get(board, (0, 0)), (d[nums[-1]].rect.width, d[nums[-1]].rect.height))]
+        if not fits:
+            continue
+        doc = min(fits, key=lambda d: d.page_count)
+        rect = doc[nums[-1]].rect
+        sizes[board] = (rect.width, rect.height)
+        backgrounds.docs[board] = doc
+    fit_canvas(wb, sizes)
+    return backgrounds
+
+def save_pdf(images, path: str) -> None:
     """PDF without relying on Pillow's JPEG codec (uses img2pdf over PNG bytes)."""
     import img2pdf
     png_bytes = []
@@ -268,28 +492,18 @@ def save_pdf(images: list[Image.Image], path: str) -> None:
     with open(path, "wb") as f:
         f.write(img2pdf.convert(png_bytes))
 
-def load_from_package(zf: zipfile.ZipFile) -> Whiteboard:
+def load_from_package(zf: zipfile.ZipFile, fit: bool = True) -> Whiteboard:
     """Scan every ftcontent<N>.xml pod and merge their whiteboard content — a
-    recording's whiteboard may live in ftcontent3 (not ftcontent1)."""
+    recording's whiteboard may live in ftcontent3 (not ftcontent1). fit=False keeps the
+    stored units, for attach_documents() to scale once the PDFs are known."""
     fts = sorted(n for n in zf.namelist() if re.fullmatch(r"ftcontent\d+\.xml", n))
-    merged_final: dict = {}
-    merged_events: list = []
-    merged_nav: list = []
-    for fidx, name in enumerate(fts):
+    parts = []
+    for pod, name in enumerate(fts):
         xml = zf.read(name).decode("utf-8", "replace")
-        if "set_WB_So" not in xml:
-            continue
-        wb = parse(xml)
-        for page, shapes in wb.final.items():
-            if shapes:
-                merged_final[(fidx, page)] = shapes
-        for t, page, sid, shape in wb.events:
-            merged_events.append((t, (fidx, page), sid, shape))
-        for t, page in wb.nav:
-            merged_nav.append((t, (fidx, page)))
-    merged_events.sort(key=lambda e: e[0])
-    merged_nav.sort(key=lambda e: e[0])
-    return Whiteboard(final=merged_final, events=merged_events, nav=merged_nav)
+        if "set_WB_So" in xml:
+            parts.append(parse_boards(xml, pod))
+    wb = _merge(parts)
+    return fit_canvas(wb) if fit else wb
 
 def load_pdf_content(zf: zipfile.ZipFile) -> list[tuple[int, int]]:
     """Page-show timeline for an Adobe "Share PDF" pod (setPdfContentSo events):
@@ -345,13 +559,15 @@ def make_pdf(zf: zipfile.ZipFile, out_path: str, scale: int = 6,
     is also written there as a small JPEG (Telegram thumbnail: <=320px). pdf_paths:
     shared PDFs to use as page backgrounds when the professor annotated a document
     (page-count must match the board)."""
-    wb = load_from_package(zf)
+    wb = load_from_package(zf, fit=False)
     if not wb.pages:
         return None
-    imgs = render_final_pages(wb, scale, pdf_backgrounds(pdf_paths, wb.pages))
-    save_pdf(imgs, out_path)
-    if thumb_path and imgs:
-        th = imgs[0].convert("RGB")
-        th.thumbnail((320, 320))
-        th.save(thumb_path, "JPEG", quality=80)
+    def pages():
+        for i, im in enumerate(iter_final_pages(wb, scale, attach_documents(wb, pdf_paths))):
+            if thumb_path and i == 0:
+                th = im.convert("RGB")
+                th.thumbnail((320, 320))
+                th.save(thumb_path, "JPEG", quality=80)
+            yield im
+    save_pdf(pages(), out_path)
     return out_path
