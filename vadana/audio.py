@@ -36,13 +36,55 @@ def _packet_ms(body) -> float:
     rate = _NELLY_RATE.get(fmt) or _FLV_RATE[(body[0] >> 2) & 3]
     return (len(body) - 1) // 64 * 256_000 / rate
 
-def repair_clock(data: bytes) -> tuple[bytes, int, float]:
-    """Re-stamp an FLV whose clock froze while it was being recorded.
+_REMOVED_RE = re.compile(
+    r'<Message time="(\d+)"(?:(?!</Message>).)*?<!\[CDATA\[streamRemoved\]\]>'
+    r'(?:(?!</Message>).)*?</Message>', re.S)
+_ENTRY_RE = re.compile(
+    r"<startTime><!\[CDATA\[(\d+)\]\]></startTime>.*?<streamName><!\[CDATA\[/?([^\]]+)\]\]>", re.S)
+
+
+def stream_windows(zf: zipfile.ZipFile) -> dict[str, int]:
+    """{stream name: ms it was live in the class}, for streams whose removal was logged."""
+    try:
+        xml = zf.read("indexstream.xml").decode("utf-8", "replace")
+    except KeyError:
+        return {}
+    out = {}
+    for msg in _REMOVED_RE.finditer(xml):
+        for start, name in _ENTRY_RE.findall(msg.group(0)):
+            out[name] = max(out.get(name, 0), int(msg.group(1)) - int(start))
+    return out
+
+
+def _undo_jump(data: bytes, tags: list, window_ms: int) -> bytes:
+    """Pull back everything after a forward clock jump that overshoots the live window."""
+    if window_ms <= 0 or len(tags) < 2:
+        return data
+    stamps = [ts for _, ts, _ in tags]
+    excess = stamps[-1] - window_ms
+    gap, at = max((b - a, i) for i, (a, b) in enumerate(zip(stamps, stamps[1:]), 1))
+    if excess < 60_000 or gap < excess - 5000:  # packets may trail the removal a little
+        return data
+    excess = min(excess, gap)
+    out = bytearray(data)
+    for p, ts, _ in tags[at:]:
+        t = max(stamps[at - 1], ts - excess)
+        out[p + 4:p + 7] = (t & 0xFFFFFF).to_bytes(3, "big")
+        out[p + 7] = t >> 24 & 0xFF
+    return bytes(out)
+
+
+def repair_clock(data: bytes, window_ms: int = 0) -> tuple[bytes, int, float]:
+    """Re-stamp an FLV whose clock froze or jumped while it was being recorded.
 
     Connect sometimes writes every audio packet with the same timestamp, so ffmpeg
     drops the whole lecture as "0 seconds". The packets themselves are intact and
     their length gives the true time. Returns (data, lead_ms, audio_seconds);
     a healthy file comes back untouched with lead_ms 0 and audio_seconds 0.
+
+    The clock can also leap hours ahead mid-lecture, which pushes the rest of the
+    sound past the end of the class. window_ms (how long the stream was really live)
+    exposes that; the leap is removed and lead_ms / audio_seconds stay 0.
     """
     if data[:3] != b"FLV":
         return data, 0, 0.0
@@ -60,7 +102,7 @@ def repair_clock(data: bytes) -> tuple[bytes, int, float]:
         return data, 0, 0.0
     total = sum(ms for _, ms in voiced)
     if total < 1.5 * (voiced[-1][0] - voiced[0][0]) + 5000:
-        return data, 0, 0.0
+        return _undo_jump(data, [t for t in tags if t[2]], window_ms), 0, 0.0
     out, clock = bytearray(data), 0.0
     for p, ts, ms in tags:
         clock = max(clock, ts)
@@ -89,11 +131,11 @@ def extract_audio(zf: zipfile.ZipFile, workdir: str, out_path: str, progress=Non
     if not segs:
         return None
     os.makedirs(workdir, exist_ok=True)
-    local = []
+    local, windows = [], stream_windows(zf)
     for s in segs:
         p = os.path.join(workdir, os.path.basename(s))
         with open(p, "wb") as f:
-            f.write(repair_clock(zf.read(s))[0])
+            f.write(repair_clock(zf.read(s), windows.get(s[:-4], 0))[0])
         local.append(p)
     total = _xml_total_seconds(zf, segs)
 

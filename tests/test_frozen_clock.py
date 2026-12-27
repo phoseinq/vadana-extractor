@@ -1,4 +1,7 @@
-from vadana.audio import repair_clock
+import io
+import zipfile
+
+from vadana.audio import repair_clock, stream_windows
 
 PACKET_MS = 8 * 256_000 / 22050
 
@@ -35,3 +38,41 @@ def test_silent_gaps_are_not_mistaken_for_a_frozen_clock():
 
 def test_non_flv_is_untouched():
     assert repair_clock(b"junk") == (b"junk", 0, 0.0)
+
+
+JUMP = 44_985_908
+
+
+def _jumped():
+    return _flv([int(i * PACKET_MS) + (JUMP if i > 500 else 0) for i in range(1000)])
+
+
+def test_clock_jump_past_the_live_window_is_removed():
+    # the last packets may land slightly after the logged removal
+    data, lead, seconds = repair_clock(_jumped(), int(1000 * PACKET_MS) - 15)
+    stamps = _stamps(data)
+    assert (lead, seconds) == (0, 0.0)
+    assert stamps == sorted(stamps)
+    assert abs(stamps[-1] - 999 * PACKET_MS) < 200
+
+
+def test_real_silence_inside_the_window_is_kept():
+    data = _flv([int(i * PACKET_MS) + (600_000 if i > 500 else 0) for i in range(1000)])
+    assert repair_clock(data, int(1000 * PACKET_MS) + 600_000) == (data, 0, 0.0)
+
+
+def test_jump_without_a_known_window_is_untouched():
+    data = _jumped()
+    assert repair_clock(data) == (data, 0, 0.0)
+
+
+def test_stream_windows_reads_the_removal_time():
+    entry = ("<startTime><![CDATA[1000]]></startTime><streamId><![CDATA[c]]></streamId>"
+             "<streamName><![CDATA[/cameraVoip_1_4]]></streamName>")
+    xml = "".join(f'<Message time="{t}" type="data"><String><![CDATA[{m}]]></String>{entry}</Message>'
+                  for t, m in ((1003, "streamAdded"), (91_000, "streamRemoved")))
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("indexstream.xml", xml)
+    with zipfile.ZipFile(buf) as z:
+        assert stream_windows(z) == {"cameraVoip_1_4": 90_000}

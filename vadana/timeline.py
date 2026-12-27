@@ -4,7 +4,7 @@ import os
 import re
 import subprocess
 
-from .audio import repair_clock
+from .audio import repair_clock, stream_windows
 
 _STREAM_RE = re.compile(
     r"<startTime><!\[CDATA\[(\d+)\]\]></startTime>\s*"
@@ -30,7 +30,7 @@ def parse_streams(indexstream_xml: str) -> list[dict]:
 def build_master_audio(zf, streams, workdir, out_path, min_bytes=50_000) -> str | None:
     """Mix every cameraVoip segment onto one full-length track at its real offset."""
     os.makedirs(workdir, exist_ok=True)
-    auds = []
+    auds, windows = [], stream_windows(zf)
     for s in streams:
         if s["type"] != "cameraVoip":
             continue
@@ -41,7 +41,7 @@ def build_master_audio(zf, streams, workdir, out_path, min_bytes=50_000) -> str 
             continue
         if len(data) < min_bytes:
             continue
-        data, lead, _ = repair_clock(data)
+        data, lead, _ = repair_clock(data, windows.get(s["name"], 0))
         p = os.path.join(workdir, os.path.basename(flv))
         with open(p, "wb") as f:
             f.write(data)
