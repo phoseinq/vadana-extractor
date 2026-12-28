@@ -316,7 +316,31 @@ def _caption(title, rec_id, *, with_size=True, with_dur=False) -> str:
         lines.append(f"📦 حجم: {meta['size'] / 1024 / 1024:.1f} مگابایت")
     if with_dur and meta.get("dur"):
         lines.append(f"⏱ مدتِ کلاس: {_hms_fa(meta['dur'])}")
+    if with_dur and meta.get("chapters"):
+        lines += _chapter_lines(meta["chapters"], 1000 - len("\n".join(lines)))
     return "\n".join(lines)
+
+def _chapter_lines(chapters, room) -> list[str]:
+    """Caption lines like "12:30 name"; Telegram makes the time a link into the video."""
+    out = ["", "📑 بخش‌های کلاس (روی زمان بزنید):"]
+    used = sum(len(x) + 1 for x in out)
+    for t, name in chapters:
+        line = f"{wb_mod.clock(t)} {name}"
+        if used + len(line) + 1 > room:
+            break
+        out.append(line)
+        used += len(line) + 1
+    return out if len(out) > 2 else []
+
+def _video_chapters(path) -> list:
+    """Chapters the renderer (here or on a node) left in the video's comment tag."""
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=comment",
+                            "-of", "json", path], capture_output=True, text=True, encoding="utf-8", timeout=60)
+        tag = json.loads(r.stdout)["format"]["tags"]["comment"]
+        return [(int(t), " ".join(str(n).split())[:60]) for t, n in json.loads(tag)["chapters"]][:12]
+    except Exception:
+        return []
 
 def _video_thumb(mp4_path, out_jpg):
     """First frame of the video as a Telegram thumbnail (<=320px). None on failure."""
@@ -969,7 +993,8 @@ async def do_video(m, rec, uid):
         os.makedirs(work, exist_ok=True)
         dur = await asyncio.to_thread(audio_mod.duration_seconds, tmp_out)
         sz = os.path.getsize(tmp_out)
-        _meta_put(rec.rec_id, date=_today_fa(), size=sz, dur=dur)
+        _meta_put(rec.rec_id, date=_today_fa(), size=sz, dur=dur,
+                  chapters=await asyncio.to_thread(_video_chapters, tmp_out))
         _BYTES.setdefault(uid, {})["ul"] = sz
         th = await asyncio.to_thread(_video_thumb, tmp_out, thumb)
         fid, _ = await _archive(tmp_out, th, uid, _full_link(rec))

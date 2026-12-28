@@ -158,3 +158,62 @@ def test_still_pictures_are_repeated_for_seeking(tmp_path):
     video._concat_file([(0.0, "a.png"), (9.0, "b.png")], str(out), tail_seconds=1.0, still_seconds=2.0)
     text = out.read_text()
     assert text.count("a.png") == 5 and text.count("duration 1.800000") == 5
+
+
+def _slides(tmp_path, pages=3):
+    fitz = pytest.importorskip("fitz")
+    doc = fitz.open()
+    for i in range(pages):
+        page = doc.new_page(width=363, height=272)
+        page.insert_text((20, 40), f"Lesson number {i + 1}", fontsize=20)
+        page.insert_text((20, 80), "a smaller body line", fontsize=10)
+    doc.save(str(tmp_path / "s.pdf"))
+    return [str(tmp_path / "s.pdf")]
+
+
+def test_printout_is_vector_keeps_the_slide_and_tells_the_time(tmp_path):
+    fitz = pytest.importorskip("fitz")
+    out = str(tmp_path / "wb.pdf")
+    assert wb.make_pdf(_board_and_slides(), out, thumb_path=str(tmp_path / "t.jpg"), pdf_paths=_slides(tmp_path))
+    doc = fitz.open(out)
+    assert doc.page_count == 2 and not doc[0].get_images()
+    assert "0:00" in doc[0].get_text() and "Lesson number 1" in doc[1].get_text()
+    assert len(doc[1].get_drawings()) >= 2                    # the stroke and the footer
+    assert (tmp_path / "t.jpg").stat().st_size > 0
+
+
+def test_damaged_slide_falls_back_to_a_picture(tmp_path, monkeypatch):
+    fitz = pytest.importorskip("fitz")
+    monkeypatch.setattr(fitz.Page, "show_pdf_page", lambda *a, **k: 0)      # "worked", but drew nothing
+    out = str(tmp_path / "wb.pdf")
+    wb.make_pdf(_board_and_slides(), out, pdf_paths=_slides(tmp_path))
+    assert fitz.open(out)[1].get_images()
+
+
+def test_text_notes_survive_in_the_printout(tmp_path):
+    fitz = pytest.importorskip("fitz")
+    note = _msg(5, "<String><![CDATA[set_WB_So_0]]></String><code><![CDATA[change]]></code>"
+                   "<name><![CDATA[9]]></name><newValue><depth><![CDATA[1]]></depth><htmlText><![CDATA["
+                   '<P><FONT SIZE="16" COLOR="#000000">exam on Monday</FONT></P>]]></htmlText>'
+                   "<type><![CDATA[text]]></type><x><![CDATA[35]]></x><y><![CDATA[274]]></y></newValue>")
+    out = str(tmp_path / "wb.pdf")
+    assert wb.make_pdf(_package(_reg(0, "4_WB8"), note), out)
+    assert "exam on Monday" in fitz.open(out)[0].get_text().replace("\xa0", " ")
+
+
+def test_chapters_name_slides_and_skip_flashes(tmp_path):
+    nav = [(0, (0, 0)), (60_000, (0, 1)), (62_000, (0, 2)), (200_000, (7, 0))]
+    marks = wb.chapters(nav, wb.pick_document(_slides(tmp_path), [(0, 2)]), 400_000)
+    assert marks == [(0, "Lesson number 1"), (62_000, "Lesson number 3"), (200_000, "تخته 1")]
+
+
+def test_chapters_stay_within_the_limit():
+    nav = [(i * 30_000, (0, i)) for i in range(80)]
+    assert len(wb.chapters(nav, wb.DocumentPages(), 80 * 30_000 + 600_000)) == 12
+
+
+def test_the_new_pen_is_drawn_despite_its_tiny_alpha():
+    b = wb.load_from_package(_package(
+        _reg(0, "4_WB8"), _shape(1, 0, 1, 100, 100, 200, 150, "newpencil", "<alpha><![CDATA[0.040000]]></alpha>")))
+    im = wb.render_page(list(b.final[(4, 0)].values()), 1)
+    assert im.convert("L").getextrema()[0] < 100

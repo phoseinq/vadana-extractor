@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import io
+import logging
 import re
 import html
 import math
 import zipfile
 from dataclasses import dataclass, field
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageStat
 
 from .ink import refine
 
@@ -52,7 +53,6 @@ class Shape:
     lines: list = field(default_factory=list)
     size: int = 21
     fill: tuple | None = None
-    alpha: float = 1.0
 
 @dataclass
 class Whiteboard:
@@ -119,7 +119,6 @@ def _figure(kind: str, nv: str, s: Shape, w: float, h: float) -> Shape:
         return (s.x + fx * w, s.y + fy * h)
 
     s.width = max(1, min(30, int(_num(nv, "strokeWeight", 2))))
-    s.alpha = _num(nv, "alpha", 1.0)
     s.color = _color(_num(nv, "strokeCol"))
     if kind == "line":
         base = at(_num(nv, "basePercentX"), _num(nv, "basePercentY"))
@@ -152,6 +151,8 @@ def _parse_shape(nv: str, t: int) -> Shape | None:
 
     if kind in ("line", "rectangle", "ellipse"):
         return _figure(kind, nv, Shape("figure", depth, t, x=bx, y=by), bw, bh)
+    # "newpencil" is the ordinary pen of newer Connect versions; its stored alpha (0.04) is
+    # a brush setting, not how faint the line looked, so alpha is ignored on purpose
     if kind in ("pencil", "pen", "newpencil"):
         block = re.search(r"<pts>(.*?)</pts>", nv, re.S)
         rel = _PT_RE.findall(block.group(1)) if block else []
@@ -159,8 +160,7 @@ def _parse_shape(nv: str, t: int) -> Shape | None:
         sc = re.search(r"<strokeCol><!\[CDATA\[([^\]]*)\]\]>", nv)
         return Shape("pencil", depth, t, pts=pts,
                      color=_color(sc.group(1)) if sc else (0, 0, 0),
-                     width=max(1, min(30, int(_num(nv, "strokeWeight", 2) * 1))),
-                     alpha=_num(nv, "alpha", 1.0))
+                     width=max(1, min(30, int(_num(nv, "strokeWeight", 2) * 1))))
     raw_m = (re.search(r"<htmlText><!\[CDATA\[(.*?)\]\]></htmlText>", nv, re.S)
              or re.search(r"<text><!\[CDATA\[(.*?)\]\]></text>", nv, re.S))
     raw = raw_m.group(1) if raw_m else ""
@@ -336,8 +336,6 @@ def _smooth(pts, steps: int = 6):
 
 def draw_shape(dr: ImageDraw.ImageDraw, s: Shape, scale: int, W: int, H: int) -> None:
     """Draw a single shape onto an existing canvas (used by both still and video)."""
-    if s.alpha < 0.1:
-        return
     if s.kind in ("pencil", "figure") and s.pts:
         pts = []
         for nx, ny in s.pts:
@@ -594,22 +592,170 @@ def load_pointer(zf: zipfile.ZipFile) -> list[tuple[int, float, float, bool]]:
     out.sort()
     return out
 
+FOOTER = 16                 # strip under each printed page for the time it was written
+
+def clock(ms) -> str:
+    s = max(0, int(ms // 1000))
+    return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+def _first_drawn(wb: Whiteboard) -> dict:
+    """(page, ink key) -> when it was first drawn; Connect re-sends old ink later on."""
+    first: dict = {}
+    for t, page, _, s in wb.events:
+        if s is not None:
+            first.setdefault((page, _ink_key(s)), t)
+    return first
+
+def _place_document(page, rect, doc, number: int) -> None:
+    """Put a PDF page under the ink, as vectors when that really works. Some lecture PDFs
+    are damaged: copying them raises, or silently leaves the page empty."""
+    import fitz
+    small = fitz.Matrix(0.25, 0.25)
+    try:
+        page.show_pdf_page(rect, doc, number)
+        src = doc[number]
+        want = src.get_pixmap(matrix=small, alpha=False)
+        got = page.get_pixmap(matrix=fitz.Matrix(want.width / rect.width, want.height / rect.height),
+                              clip=rect, alpha=False)
+        a = Image.frombytes("RGB", (want.width, want.height), want.samples).convert("L")
+        b = Image.frombytes("RGB", (got.width, got.height), got.samples).convert("L").resize(a.size)
+        ink = 255 - ImageStat.Stat(a).mean[0]
+        if ImageStat.Stat(ImageChops.difference(a, b)).mean[0] <= 0.25 * ink + 0.05:
+            return
+    except Exception:
+        pass
+    pix = doc[number].get_pixmap(dpi=200, alpha=False)
+    page.draw_rect(rect, color=None, fill=(1, 1, 1))
+    page.insert_image(rect, stream=pix.tobytes("jpeg", jpg_quality=88))
+
+def _ink_vectors(page, s: Shape) -> None:
+    import fitz
+    color = tuple(v / 255 for v in s.color)
+    if s.kind == "text":
+        text = "<br>".join(html.escape(ln) for ln in s.lines)
+        if text:
+            box = fitz.Rect(s.x, s.y, page.rect.width, s.y + s.size * 1.5 * len(s.lines) + s.size)
+            page.insert_htmlbox(box, f'<div style="font-size:{s.size}px;color:rgb{s.color}">{text}</div>')
+        return
+    pts = []
+    for x, y in s.pts:
+        if math.isfinite(x) and math.isfinite(y) and (not pts or pts[-1] != (x, y)):
+            pts.append((x, y))
+    pts = [fitz.Point(*p) for p in pts]
+    if not pts:
+        return
+    shape = page.new_shape()
+    if len(pts) == 1:
+        shape.draw_circle(pts[0], s.width / 2)
+        shape.finish(color=None, fill=color)
+    else:
+        if s.kind == "figure" or len(pts) == 2:
+            shape.draw_polyline(pts)
+        else:                                    # the same Catmull-Rom curve as _smooth()
+            for i in range(len(pts) - 1):
+                before, after = pts[max(0, i - 1)], pts[min(len(pts) - 1, i + 2)]
+                shape.draw_bezier(pts[i], pts[i] + (pts[i + 1] - before) / 6,
+                                  pts[i + 1] - (after - pts[i]) / 6, pts[i + 1])
+        fill = tuple(v / 255 for v in s.fill) if s.fill is not None else None
+        shape.finish(color=color, fill=fill, width=s.width, lineCap=1, lineJoin=1, closePath=False)
+    shape.commit()
+
+def save_vector_pdf(wb: Whiteboard, documents: DocumentPages, path: str) -> None:
+    """The printout as real curves: sharp at any zoom and a fraction of the raster size.
+    Under each page stands the time it was written, to find that moment in the video."""
+    import fitz
+    out, first = fitz.open(), _first_drawn(wb)
+    for key, shapes in sheets(wb):
+        w, h = wb.size(key)
+        page = out.new_page(width=w, height=h + FOOTER)
+        doc = documents.docs.get(key[0])
+        if doc is not None and 0 <= key[1] < doc.page_count:
+            _place_document(page, fitz.Rect(0, 0, w, h), doc, key[1])
+        for s in sorted(shapes, key=lambda s: s.depth):
+            _ink_vectors(page, s)
+        times = [first[k] for k in ((key, _ink_key(s)) for s in shapes) if k in first]
+        page.draw_rect(fitz.Rect(0, h, w, h + FOOTER), color=None, fill=(1, 1, 1))
+        if times:
+            a, b = clock(min(times)), clock(max(times))
+            page.insert_text((8, h + 11), a if a == b else f"{a} - {b}", fontsize=9, color=(0.35, 0.35, 0.35))
+    out.save(path, deflate=True, garbage=3)
+
+def pick_document(pdf_paths, nav) -> DocumentPages:
+    """The PDF a page-flip list belongs to (the shortest one long enough), as board 0."""
+    out = DocumentPages()
+    try:
+        import fitz
+    except ImportError:
+        return out
+    last = max((p for _, p in nav), default=0)
+    docs = []
+    for path in dict.fromkeys(pdf_paths or []):
+        try:
+            docs.append(fitz.open(path))
+        except Exception:
+            continue
+    fits = [d for d in docs if d.page_count > last]
+    if fits:
+        out.docs[0] = min(fits, key=lambda d: d.page_count)
+    return out
+
+def _title(doc, number: int) -> str:
+    """Biggest line in the upper half of a slide, as its name."""
+    best, size = "", 0.0
+    page = doc[number]
+    for block in page.get_text("dict")["blocks"]:
+        for line in block.get("lines", []):
+            text = " ".join("".join(sp["text"] for sp in line["spans"]).split())
+            big = max(sp["size"] for sp in line["spans"])
+            if len(text) > 3 and line["bbox"][1] < page.rect.height / 2 and big > size + 0.5:
+                best, size = text, big
+    if any(ord(ch) < 32 or 0xE000 <= ord(ch) <= 0xF8FF or ch == "\ufffd" for ch in best):
+        return ""                                # a font without a readable text layer
+    return best if len(best) <= 40 else best[:39].rstrip() + "…"
+
+def chapters(nav, documents, end_ms: int, limit: int = 12) -> list[tuple[int, str]]:
+    """[(time_ms, name)] for the pages that stayed on screen, at most `limit` of them."""
+    steps = [e for i, e in enumerate(nav) if i == 0 or nav[i - 1][1] != e[1]]
+    kept: list = []                              # [time, page, how long it stayed]
+    for i, (t, page) in enumerate(steps):
+        stay = (steps[i + 1][0] if i + 1 < len(steps) else end_ms) - t
+        if stay < 20_000:
+            continue
+        if kept and kept[-1][1] == page:         # back after a glance at another page
+            kept[-1][2] += stay
+        else:
+            kept.append([t, page, stay])
+    kept = [k[:2] for k in sorted(sorted(kept, key=lambda k: -k[2])[:limit], key=lambda k: k[0])]
+    boards: list = []
+    out = []
+    for t, page in kept:
+        doc = documents.docs.get(page[0])
+        if doc is not None and 0 <= page[1] < doc.page_count:
+            name = _title(doc, page[1]) or f"صفحه {page[1] + 1}"
+        else:
+            if page not in boards:
+                boards.append(page)
+            name = f"تخته {boards.index(page) + 1}"
+        out.append((int(t), name))
+    return out if len(out) > 1 else []
+
 def make_pdf(zf: zipfile.ZipFile, out_path: str, scale: int = 6,
              thumb_path: str | None = None, pdf_paths=None) -> str | None:
-    """Render the whiteboard's final pages to a PDF (high-res raster, scale 6 / 3x
-    supersample). None if no whiteboard content. If thumb_path is given, the first page
-    is also written there as a small JPEG (Telegram thumbnail: <=320px). pdf_paths:
-    shared PDFs to use as page backgrounds when the professor annotated a document
-    (page-count must match the board)."""
+    """Print the whiteboard's pages to a PDF of real curves (raster at `scale` if that fails).
+    None if no whiteboard content. If thumb_path is given, the first page is also written
+    there as a small JPEG (Telegram thumbnail: <=320px). pdf_paths: shared PDFs to use as
+    page backgrounds when the professor annotated a document."""
     wb = load_from_package(zf, fit=False)
     if not sheets(wb):
         return None
-    def pages():
-        for i, im in enumerate(iter_final_pages(wb, scale, attach_documents(wb, pdf_paths))):
-            if thumb_path and i == 0:
-                th = im.convert("RGB")
-                th.thumbnail((320, 320))
-                th.save(thumb_path, "JPEG", quality=80)
-            yield im
-    save_pdf(pages(), out_path)
+    documents = attach_documents(wb, pdf_paths)
+    if thumb_path:
+        th = next(iter_final_pages(wb, 1, documents)).convert("RGB")
+        th.thumbnail((320, 320))
+        th.save(thumb_path, "JPEG", quality=80)
+    try:
+        save_vector_pdf(wb, documents, out_path)
+    except Exception:
+        logging.exception("vector PDF failed; falling back to page images")
+        save_pdf(iter_final_pages(wb, scale, documents), out_path)
     return out_path

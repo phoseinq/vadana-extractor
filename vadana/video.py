@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -512,7 +513,7 @@ def make_full_video(zf, work_dir, out_path, scale: int = 2, max_fps: float = 4.0
     audio_path = tl.build_master_audio(zf, streams, work_dir, os.path.join(work_dir, "master.flac"))
 
     rep("render", 22)
-    wb_frames = []
+    wb_frames, marks = [], []
     if wb.has_ink:
         # the whiteboard's own page-flip list is sparse (only moments the prof drew);
         # the shared document's currentPage timeline is far richer and starts earlier.
@@ -521,6 +522,7 @@ def make_full_video(zf, work_dir, out_path, scale: int = 2, max_fps: float = 4.0
         if pdf_nav and pdf_paths:
             wb.add_document_nav(pdf_nav)
         backgrounds = wb_mod.attach_documents(wb, pdf_paths, {pk for _, pk in wb.nav})
+        marks = wb_mod.chapters(_clean_nav(wb.nav) if wb.nav else [], backgrounds, int(master_s * 1000))
         wb_frames = build_frames(wb, os.path.join(work_dir, "frames"), scale=RENDER_SCALE, max_fps=max_fps,
                            progress=lambda i, n: rep("render", 22 + int(28 * i / max(1, n))),
                            backgrounds=backgrounds, out_size=(OUT_W, OUT_H), ext=ext)
@@ -561,6 +563,8 @@ def make_full_video(zf, work_dir, out_path, scale: int = 2, max_fps: float = 4.0
         pointer = wb_mod.load_pointer(zf)
         pdf_frames_list, pdf_win = pdf_content_frames(
             pdf_paths, pdf_nav, pointer, os.path.join(work_dir, "sp"), OUT_W, OUT_H, ext)
+        marks = wb_mod.chapters([(t, (0, p)) for t, p in _pdf_page_changes(pdf_nav)],
+                                wb_mod.pick_document(pdf_paths, pdf_nav), int(master_s * 1000))
 
     def in_share(t):
         return any(a <= t < b for a, b in windows)
@@ -582,11 +586,12 @@ def make_full_video(zf, work_dir, out_path, scale: int = 2, max_fps: float = 4.0
 
     rep("encode", 76)
     _mux_timed(frames, audio_path, out_path, work_dir, master_s,
-               progress=lambda fr: rep("encode", 76 + fr * 23))
+               progress=lambda fr: rep("encode", 76 + fr * 23),
+               chapters=[(t, name) for t, name in marks if not in_share(t / 1000)])
     rep("done", 100)
     return out_path
 
-def _mux_timed(frames, audio_path, out_path, workdir, master_s, progress=None):
+def _mux_timed(frames, audio_path, out_path, workdir, master_s, progress=None, chapters=None):
     list_path = os.path.join(workdir, "frames.txt")
     _concat_file(frames, list_path, tail_seconds=max(1.0, master_s - frames[-1][0]),
                  still_seconds=STILL_SECONDS)
@@ -601,6 +606,8 @@ def _mux_timed(frames, audio_path, out_path, workdir, master_s, progress=None):
         cmd += ["-c:a", "aac", "-b:a", "96k"]
         if DENOISE_AF:
             cmd += ["-af", DENOISE_AF]
+    if chapters:                                 # the bot reads them back for the caption
+        cmd += ["-metadata", "comment=" + json.dumps({"chapters": chapters}, ensure_ascii=False)]
     cmd += [out_path]
     with open(os.path.join(workdir, "ffmpeg.err"), "w") as errf:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, text=True)
