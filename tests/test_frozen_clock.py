@@ -76,3 +76,23 @@ def test_stream_windows_reads_the_removal_time():
         z.writestr("indexstream.xml", xml)
     with zipfile.ZipFile(buf) as z:
         assert stream_windows(z) == {"cameraVoip_1_4": 90_000}
+
+
+def test_a_pause_inside_a_stream_stays_in_the_track(tmp_path):
+    import shutil
+    import subprocess
+    import pytest
+    from vadana import timeline
+    if not shutil.which("ffmpeg"):
+        pytest.skip("needs ffmpeg")
+    data = _flv([int(i * PACKET_MS) + (20_000 if i >= 300 else 0) for i in range(600)])
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("cameraVoip_0_1.flv", data)
+    out = str(tmp_path / "m.flac")
+    with zipfile.ZipFile(buf) as z:
+        timeline.build_master_audio(z, [{"type": "cameraVoip", "name": "cameraVoip_0_1", "start_ms": 1000}],
+                                    str(tmp_path), out)
+    secs = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", out],
+                                capture_output=True, text=True).stdout)
+    assert abs(secs - (1 + 20 + 600 * PACKET_MS / 1000)) < 0.5

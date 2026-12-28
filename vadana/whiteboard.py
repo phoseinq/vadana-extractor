@@ -91,6 +91,11 @@ class Whiteboard:
         return sorted(p for p, shapes in self.final.items() if shapes)
 
     @property
+    def has_ink(self) -> bool:
+        """Anything drawn at any time, also when the board was wiped before the end."""
+        return any(s is not None for _, _, _, s in self.events)
+
+    @property
     def duration_ms(self) -> int:
         return max((t for t, *_ in self.events), default=0)
 
@@ -385,12 +390,49 @@ def render_page(shapes, scale: int = 2, label: str | None = None, ss: int = 2,
         ImageDraw.Draw(im).text((8, 8), label, fill=(210, 210, 210), font=_font(20))
     return im
 
+WIPE_STROKES = 15          # fewer than this is a correction, not a cleaned board
+WIPE_GAP_MS = 10_000
+
+def _ink_key(s: Shape):
+    ends = (s.pts[0], s.pts[-1]) if s.pts else ((s.x, s.y),)
+    return (s.kind, len(s.pts), tuple(s.lines), tuple((round(x), round(y)) for x, y in ends))
+
+def sheets(wb: Whiteboard) -> list[tuple]:
+    """[(page key, shapes)] for a printout: every page as it ended, plus the state of a
+    page just before the professor wiped it to write something new. Connect also deletes
+    and re-sends strokes on page flips, so a state only counts when it holds ink that no
+    later sheet of that page shows."""
+    live: dict = {}
+    before: dict = {}
+    last_cut: dict = {}
+    for t, page, sid, shape in wb.events:
+        now = live.setdefault(page, {})
+        if shape is not None:
+            now[sid] = shape
+        elif sid in now:
+            if t - last_cut.get(page, -WIPE_GAP_MS - 1) > WIPE_GAP_MS:
+                before.setdefault(page, []).append(list(now.values()))
+            last_cut[page] = t
+            del now[sid]
+    out = []
+    for page in sorted(set(wb.pages) | set(before)):
+        final = list(wb.final.get(page, {}).values())
+        kept = [final] if final else []
+        known = {_ink_key(s) for s in final}
+        for state in reversed(before.get(page, [])):
+            keys = {_ink_key(s) for s in state}
+            if len(keys - known) >= WIPE_STROKES:
+                kept.append(state)
+                known |= keys
+        out += [(page, shapes) for shapes in reversed(kept)]
+    return out
+
 def iter_final_pages(wb: Whiteboard, scale: int = 2, backgrounds=None, ss: int = 2):
     """Final pages one at a time: a single page can take 50 MB."""
     backgrounds = {} if backgrounds is None else backgrounds
-    return (render_page(list(wb.final[p].values()), scale, f"page {i + 1}", ss=ss, bg=backgrounds.get(p),
+    return (render_page(shapes, scale, f"page {i + 1}", ss=ss, bg=backgrounds.get(p),
                         size=wb.size(p))
-            for i, p in enumerate(wb.pages))
+            for i, (p, shapes) in enumerate(sheets(wb)))
 
 def render_final_pages(wb: Whiteboard, scale: int = 2, backgrounds=None, ss: int = 2) -> list[Image.Image]:
     return list(iter_final_pages(wb, scale, backgrounds, ss))
@@ -457,7 +499,7 @@ def attach_documents(wb: Whiteboard, pdf_paths, extra_pages=()) -> DocumentPages
     ponytail: several PDFs can fit one board (same slide size, enough pages); the one with
     the fewest spare pages wins. Matching by file name would need the share-pod metadata."""
     ext, sizes, backgrounds = extents(wb), {}, DocumentPages()
-    keys = set(wb.pages) | set(extra_pages)
+    keys = {page for page, _ in sheets(wb)} | set(extra_pages)
     try:
         import fitz
     except ImportError:
@@ -560,7 +602,7 @@ def make_pdf(zf: zipfile.ZipFile, out_path: str, scale: int = 6,
     shared PDFs to use as page backgrounds when the professor annotated a document
     (page-count must match the board)."""
     wb = load_from_package(zf, fit=False)
-    if not wb.pages:
+    if not sheets(wb):
         return None
     def pages():
         for i, im in enumerate(iter_final_pages(wb, scale, attach_documents(wb, pdf_paths))):

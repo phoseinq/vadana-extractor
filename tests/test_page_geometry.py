@@ -111,3 +111,50 @@ def test_ink_leaves_short_or_broken_strokes_alone():
     assert ink.refine([(0, 0), (1, 1)]) == [(0, 0), (1, 1)]
     bad = [(0, 0), (1, float("nan")), (2, 2), (3, 3)]
     assert ink.refine(bad) is bad
+
+
+def _strokes(t, page, first, n):
+    return [_shape(t + i, page, first + i, 20 + 30 * i, 40 + first, 25, 30) for i in range(n)]
+
+
+def _delete(t, page, sid):
+    return _msg(t, f"<String><![CDATA[set_WB_So_{page}]]></String><code><![CDATA[delete]]></code>"
+                   f"<name><![CDATA[{sid}]]></name><newValue></newValue>")
+
+
+def test_a_wiped_board_gets_its_own_sheet():
+    b = wb.load_from_package(_package(
+        _reg(0, "4_WB8"), *_strokes(10, 0, 1, 18), *[_delete(60_000 + i, 0, 1 + i) for i in range(18)],
+        *_strokes(90_000, 0, 200, 3)))
+    assert [(p, len(s)) for p, s in wb.sheets(b)] == [((4, 0), 18), ((4, 0), 3)]
+
+
+def test_resent_strokes_and_small_corrections_add_no_sheet():
+    b = wb.load_from_package(_package(
+        _reg(0, "4_WB8"), *_strokes(10, 0, 1, 18), *[_delete(60_000 + i, 0, 1 + i) for i in range(18)],
+        *_strokes(60_100, 0, 1, 18), _delete(90_000, 0, 1), _delete(90_001, 0, 2)))
+    assert len(wb.sheets(b)) == 1
+
+
+def test_partial_refresh_matches_a_full_resize():
+    np = pytest.importorskip("numpy")
+    from PIL import Image, ImageDraw
+    from vadana import video
+    board = Image.new("RGB", (3200, 2400), "white")
+    sheet = video._Sheet(board, 2560, 1440)
+    sheet.frame(board)
+    for i in range(6):
+        s = wb.Shape("pencil", 1, 0, pts=[(40 + 120 * i, 50), (90 + 110 * i, 300 + 40 * i), (60 + 120 * i, 580)], width=2)
+        wb.draw_shape(ImageDraw.Draw(board), s, 4, 3200, 2400)
+        sheet.touch(video._ink_box(s, 4))
+        got = sheet.frame(board)
+    full = video._Sheet(board, 2560, 1440).frame(board)
+    assert np.abs(np.asarray(got, int) - np.asarray(full, int)).max() <= 2
+
+
+def test_still_pictures_are_repeated_for_seeking(tmp_path):
+    from vadana import video
+    out = tmp_path / "l.txt"
+    video._concat_file([(0.0, "a.png"), (9.0, "b.png")], str(out), tail_seconds=1.0, still_seconds=2.0)
+    text = out.read_text()
+    assert text.count("a.png") == 5 and text.count("duration 1.800000") == 5

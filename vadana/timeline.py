@@ -4,7 +4,7 @@ import os
 import re
 import subprocess
 
-from .audio import repair_clock, stream_windows
+from .audio import first_audio_ms, repair_clock, stream_windows
 
 _STREAM_RE = re.compile(
     r"<startTime><!\[CDATA\[(\d+)\]\]></startTime>\s*"
@@ -41,11 +41,11 @@ def build_master_audio(zf, streams, workdir, out_path, min_bytes=50_000) -> str 
             continue
         if len(data) < min_bytes:
             continue
-        data, lead, _ = repair_clock(data, windows.get(s["name"], 0))
+        data = repair_clock(data, windows.get(s["name"], 0))[0]
         p = os.path.join(workdir, os.path.basename(flv))
         with open(p, "wb") as f:
             f.write(data)
-        auds.append((p, s["start_ms"] + lead))
+        auds.append((p, s["start_ms"] + first_audio_ms(data)))
     if not auds:
         return None
 
@@ -54,9 +54,13 @@ def build_master_audio(zf, streams, workdir, out_path, min_bytes=50_000) -> str 
         cmd += ["-i", p]
     parts, labels = [], []
     for i, (_, delay) in enumerate(auds):
-        parts.append(f"[{i}:a]aresample=44100,adelay={delay}|{delay}[a{i}]")
+        # amix ignores the clock inside a stream, so pauses must be real silence before it
+        parts.append(f"[{i}:a]asetpts=PTS-STARTPTS,aresample=44100:async=1,adelay={delay}|{delay}[a{i}]")
         labels.append(f"[a{i}]")
     parts.append(f"{''.join(labels)}amix=inputs={len(auds)}:dropout_transition=0:normalize=0[a]")
-    cmd += ["-filter_complex", ";".join(parts), "-map", "[a]", "-c:a", "aac", "-b:a", "96k", out_path]
+    # FLAC when another pass will encode the final track, so the voice is compressed once
+    codec = (["-c:a", "flac", "-compression_level", "0"] if out_path.endswith(".flac")
+             else ["-c:a", "aac", "-b:a", "96k"])
+    cmd += ["-filter_complex", ";".join(parts), "-map", "[a]", *codec, out_path]
     subprocess.run(cmd, check=True)
     return out_path

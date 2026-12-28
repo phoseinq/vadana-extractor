@@ -112,6 +112,17 @@ def repair_clock(data: bytes, window_ms: int = 0) -> tuple[bytes, int, float]:
         clock += ms
     return bytes(out), voiced[0][0], total / 1000
 
+def first_audio_ms(data: bytes) -> int:
+    """Clock value of the first sound in an FLV; ffmpeg drops it, so the offset needs it."""
+    pos = int.from_bytes(data[5:9], "big") + 4 if data[:3] == b"FLV" else len(data)
+    while pos + 12 <= len(data):
+        size = int.from_bytes(data[pos + 1:pos + 4], "big")
+        if data[pos] == 8 and size > 1:
+            return int.from_bytes(data[pos + 4:pos + 7], "big") | data[pos + 7] << 24
+        pos += 11 + size + 4
+    return 0
+
+
 def _xml_total_seconds(zf, flv_names) -> float:
     """Total audio duration from the cameraVoip XML metadata (FLV ffprobe says N/A)."""
     total = 0.0
