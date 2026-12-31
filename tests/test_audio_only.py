@@ -15,7 +15,7 @@ from bot import lang  # noqa: E402
 
 
 def _buttons(**caps):
-    base = {"ppt": [], "wb": False, "video": False, "files": False, "audio": False}
+    base = {"ppt": [], "wb": False, "video": False, "files": False, "audio": False, "clip": False}
     kb = b._caps_keyboard("k", {**base, **caps}, 1)
     return [x.callback_data for row in kb.inline_keyboard for x in row]
 
@@ -24,6 +24,7 @@ def _buttons(**caps):
     ({"audio": True}, ["act:audio:k"]),
     ({"audio": True, "files": True}, ["act:files:k", "act:audio:k"]),
     ({"audio": True, "video": True}, ["act:video:k"]),
+    ({"audio": True, "clip": True}, ["act:clip:k", "act:audio:k"]),
     ({}, []),
 ])
 def test_sound_is_offered_when_there_is_no_video(monkeypatch, caps, want):

@@ -101,6 +101,12 @@ TEXTS = {
     "⚠️ {n} فایل ارسال نشد؛ همان دکمه را دوباره بزنید.": "⚠️ Files not sent: {n}. Tap the same button again.",
     "ℹ️ این کلاس چیزی برای دانلود ندارد.": "ℹ️ This class has nothing to download.",
     "موقع ضبط نه صدایی ثبت شده، نه تخته یا فایلی.": "No sound, whiteboard or file was recorded.",
+    "🎬 ویدیوی استاد": "🎬 Teacher's video", "🎬 ویدیویی که استاد پخش کرده": "🎬 Video played in the class",
+    "📥 در حال دریافت ویدیوی استاد…": "📥 Downloading the teacher's video…",
+    "یک ویدیوی دیگر در حال دریافت است؛ بعدش نوبت شماست.": "Another video is downloading; you are next.",
+    "⚠️ ویدیوی استاد دانلود نشد": "⚠️ The teacher's video could not be downloaded",
+    "کلاس را دوباره باز کنید و لینک تازه‌اش را بفرستید. اگر باز هم نشد، ویدیو از سرور دانشگاه پاک شده یا خیلی بزرگ است.":
+        "Reopen the class and send its new link. If it still fails, the video was removed from the university's server or is too big.",
     "🎧 صدا": "🎧 Audio", "⏱ طول صدا: {n} دقیقه": "⏱ Audio length: {n} min",
     "⏱ طول صدا: {n} ساعت و {n} دقیقه": "⏱ Audio length: {n} h {n} min",
     "ℹ️ این کلاس چیزی برای ارسال ندارد.": "ℹ️ This class has nothing to send.",

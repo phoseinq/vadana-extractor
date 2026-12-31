@@ -44,7 +44,7 @@ from bot.reports import (PendingReports, RecentJobs, PackageKeeper,
 from vadana.connect import (parse_recording_url, ConnectClient, Recording,
                             is_valid_recording, resolve_room_recording,
                             resolves_public, check_package)
-from vadana.slides import download_slides, category_of, find_shared_files
+from vadana.slides import download_slides, category_of, find_shared_files, find_shared_videos
 from vadana import audio as audio_mod
 from vadana import geo
 from vadana import diagnose as diag_mod
@@ -217,6 +217,7 @@ STAGE = {
 }
 STAGE_MEDIA = dict(STAGE, render="📊 در حال آماده‌سازی اسلایدها…")
 L_FETCH = "📥 در حال دریافت کلاس…"
+L_CLIP = "📥 در حال دریافت ویدیوی استاد…"
 L_WB_RENDER = "📝 در حال آماده‌سازی صفحات وایت‌برد…"
 L_PREP = "📄 در حال آماده‌سازی فایل‌ها…"
 
@@ -232,6 +233,7 @@ ACTIVE_STATUS: dict[int, Message] = {}
 LAST_USED: dict[int, float] = {}
 SLIDES_SEM = asyncio.Semaphore(config.MAX_CONCURRENT)
 VIDEO_SEM = asyncio.Semaphore(config.MAX_VIDEO_CONCURRENT)
+CLIP_SEM = asyncio.Semaphore(1)
 REG = None
 NODE_EVENTS: dict[str, asyncio.Event] = {}
 
@@ -401,15 +403,17 @@ def _capabilities(zf: zipfile.ZipFile) -> dict:
     d = diag_mod.diagnose(zf)
     pres = pres_mod.presentations_in_package(zf)
     try:
-        shared = find_shared_files(zf.read("mainstream.xml").decode("utf-8", "replace"))
+        main_xml = zf.read("mainstream.xml").decode("utf-8", "replace")
+        shared, clips = find_shared_files(main_xml), find_shared_videos(main_xml)
     except Exception:
-        shared = []
+        shared, clips = [], []
     has_visual = d["code"] in ("wb_ok", "screenshare", "pdf_only") or bool(pres)
     has_audio = bool(d.get("av_sec")) or bool(d.get("flv"))
     return {
         "ppt": [p.name for p in pres],
         "wb": d["code"] == "wb_ok",
         "files": bool(shared),
+        "clip": bool(clips),
         "names": sorted({name for _, name in shared} | {p.name for p in pres if p.name}),
         "video": bool(has_audio and (has_visual or not d["has_indexstream"])),
         "audio": bool(audio_mod.main_audio_segments(zf)),
@@ -507,6 +511,7 @@ def _video_allowed(uid) -> bool:
 def _caps_keyboard(rec_id: str, caps: dict, uid: int) -> InlineKeyboardMarkup:
     have = [("ppt", "📊 پاورپوینت", caps["ppt"]), ("wb", "📝 وایت‌برد", caps["wb"]),
             ("video", "🎬 ویدیو", caps["video"] and _video_allowed(uid)),
+            ("clip", "🎬 ویدیوی استاد", caps["clip"]),
             ("files", "📄 جزوه و فایل‌ها", caps["files"])]
     btns = [InlineKeyboardButton(text=t, callback_data=f"act:{k}:{rec_id}",
                                  style="success" if k in ("ppt", "wb") else "primary")
@@ -1267,6 +1272,8 @@ async def _run_job(m, rec, mode, uid):
             await do_ppt(m, rec, uid)
         elif mode == "audio":
             await do_audio(m, rec, uid)
+        elif mode == "clip":
+            await do_clip(m, rec, uid)
         else:
             await do_files(m, rec, USER_FILETYPE.get(uid, "all"), uid)
         ok = True
@@ -1638,6 +1645,85 @@ async def _offer_audio(status, rec, zf, work):
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="🎧 M4A", callback_data=f"aud:m4a:{rec.key}"),
             InlineKeyboardButton(text="🎵 MP3", callback_data=f"aud:mp3:{rec.key}")]]))
+
+def _fast_start(src, out) -> str:
+    """The same video with its index first, so a phone can play it while it loads."""
+    try:
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-map", "0:v:0", "-map", "0:a:0?",
+                        "-c", "copy", "-movflags", "+faststart", out], check=True, timeout=900)
+        os.remove(src)
+        return out
+    except Exception:
+        return src
+
+async def do_clip(m, rec, uid):
+    """The video files the presenter played in the class, as they were uploaded."""
+    status = await m.reply("🔎 در حال بررسی…")
+    ACTIVE_STATUS[uid] = status
+    title = _caption("🎬 ویدیویی که استاد پخش کرده", rec.key)
+    ready = dict(_store_get("clip", rec.key) or {})
+    prog, stop = _Prog(), asyncio.Event()
+    if CLIP_SEM.locked():
+        prog.queued = True
+        prog.label = "یک ویدیوی دیگر در حال دریافت است؛ بعدش نوبت شماست."
+    ACTIVE_STOP[uid] = stop
+    poller = asyncio.create_task(_poll(status, prog, stop))
+    work = os.path.join(config.WORK_DIR, f"{rec.key}_{uid}_clip")
+    RECENT_JOBS.note(uid, rec.key, src="archive" if ready else "fresh", builder="local", out="clip")
+    failed = 0
+    try:
+        client = ConnectClient(rec.host, rec.token, proxy=_proxy_for(rec.host))
+        zf = await _open_package_cached(client, rec, lambda g, t: None)
+        clips = await asyncio.to_thread(
+            lambda: find_shared_videos(zf.read("mainstream.xml").decode("utf-8", "replace")))
+        for i, cid in enumerate(clips):
+            if cid in ready:
+                continue
+            async with CLIP_SEM:
+                if stop.is_set():
+                    return
+                shutil.rmtree(work, ignore_errors=True)
+                os.makedirs(work, exist_ok=True)
+                _T0[uid] = time.time()
+
+                def step(got, total, at=i):
+                    if stop.is_set():
+                        raise RuntimeError("cancelled")
+                    _track_dl(uid, got)
+                    prog.set(L_CLIP, (at + got / total * 0.85) / len(clips) * 100)
+                try:
+                    path = await asyncio.to_thread(client.download_shared_video, cid,
+                                                   os.path.join(work, "in.mp4"), step)
+                    prog.set("📤 در حال ارسال…", (i + 0.9) / len(clips) * 100)
+                    path = await asyncio.to_thread(_fast_start, path, os.path.join(work, "clip.mp4"))
+                    thumb = await asyncio.to_thread(_video_thumb, path, os.path.join(work, "t.jpg"))
+                    _BYTES.setdefault(uid, {})["ul"] = os.path.getsize(path)
+                    name = _file_name(rec.key, "Shared video" + (f" {i + 1}" if len(clips) > 1 else ""), ".mp4")
+                    ready[cid], _ = await _archive(path, thumb, uid, _full_link(rec), name,
+                                                   " · ".join(x for x in (_took(uid), _tags(rec.key)) if x))
+                    _store_put("clip", rec.key, ready)
+                except Exception as e:
+                    if stop.is_set():
+                        return
+                    if _is_transient(e) and len(clips) == 1:
+                        raise
+                    log.warning("shared video failed [rec=%s]: %s %s", rec.key, type(e).__name__, e)
+                    failed += 1
+        stop.set(); await poller
+        if not ready:
+            await status.edit_text("⚠️ ویدیوی استاد دانلود نشد\n\n"
+                                   "کلاس را دوباره باز کنید و لینک تازه‌اش را بفرستید. اگر باز هم نشد، ویدیو از سرور دانشگاه پاک شده یا خیلی بزرگ است.")
+            return
+        for cid in clips:
+            if cid in ready and not await _send_fid(m, ready[cid], True, title, markup=_report_kb(rec.key)):
+                failed += 1
+        _stat(uid, "videos")
+        await _finish(status, failed)
+    finally:
+        stop.set()
+        if not poller.done():
+            await poller
+        shutil.rmtree(work, ignore_errors=True)
 
 async def do_audio(m, rec, uid):
     status = await m.reply("🔎 در حال بررسی…")

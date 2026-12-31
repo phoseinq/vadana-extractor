@@ -31,6 +31,20 @@ def find_shared_files(mainstream_xml: str) -> list[tuple[str, str]]:
             out.append((base, name))
     return out
 
+_DESCRIPTOR_RE = re.compile(r"<documentDescriptor>(.*?)</documentDescriptor>", re.S)
+_FIELD_RE = re.compile(r"<(theType|registerContentUrl)><!\[CDATA\[([^\]]+)\]\]>")
+
+def find_shared_videos(mainstream_xml: str) -> list[str]:
+    """Content ids of the video files the presenter played in the class. They have no
+    downloadUrl and are not in the package; their own folder holds them."""
+    out: list[str] = []
+    for block in _DESCRIPTOR_RE.findall(mainstream_xml):
+        d = dict(_FIELD_RE.findall(block))
+        cid = d.get("registerContentUrl", "").strip("/")
+        if d.get("theType") == "mp4" and re.fullmatch(r"[a-z0-9]+", cid) and cid not in out:
+            out.append(cid)
+    return out
+
 def _safe_name(name: str) -> str:
     """Filename safe to join onto an output dir — strips any directory part and
     leading dots so a crafted name can't escape via path traversal (e.g. '..')."""

@@ -4,11 +4,14 @@ import hashlib
 import html
 import io
 import ipaddress
+import os
 import re
+import shutil
 import socket
+import threading
 import time
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlparse, parse_qs
 
@@ -35,6 +38,8 @@ MAX_PACKAGE = 900 * 1024 * 1024
 MAX_UNPACKED = 6 * 1024 ** 3
 CONNECT_S = 5
 PARTS, PARALLEL_FROM = 4, 6 * 1024 * 1024
+MAX_SHARED_VIDEO = 1900 * 1024 * 1024
+DISK_SPARE = 1024 ** 3
 MAX_XML = 300 * 1024 * 1024
 
 def resolves_public(host: str) -> bool:
@@ -232,6 +237,80 @@ class ConnectClient:
                 return data if zf.testzip() is None else None
         except Exception:
             return None
+
+    def download_shared_video(self, content_id: str, out_path: str, progress=None) -> str:
+        """The video a presenter played: its folder comes as a zip, too big for memory.
+        progress(downloaded, total) may raise to stop the download."""
+        path = f"/{content_id}/output/{content_id}.zip?download=zip"
+        with self.get(path, timeout=(20, 180), stream=True, headers={"Range": "bytes=0-0"}) as r:
+            size = re.search(r"/(\d+)$", r.headers.get("content-range", ""))
+            if r.status_code != 206 or not size:
+                raise RuntimeError("shared video is not available")
+        total = int(size[1])
+        if total > MAX_SHARED_VIDEO:
+            raise RuntimeError("shared video too large")
+        if shutil.disk_usage(os.path.dirname(os.path.abspath(out_path))).free < 2 * total + DISK_SPARE:
+            raise RuntimeError("no room for the shared video")
+        packed = out_path + ".zip"
+        got, stopped, step = {}, threading.Event(), -(-total // PARTS)
+
+        def piece(first):
+            size, idle = min(total - first, step), 0
+            got[first] = 0
+            while got[first] < size and not stopped.is_set():
+                before = got[first]
+                try:
+                    with self.get(path, timeout=(20, 120), stream=True, headers={
+                            "Range": f"bytes={first + before}-{first + size - 1}"}) as r, open(packed, "r+b") as f:
+                        if r.status_code != 206:
+                            raise RuntimeError("shared video is not available")
+                        f.seek(first + before)
+                        for chunk in r.iter_content(262144):
+                            if stopped.is_set():
+                                return
+                            if got[first] + len(chunk) > size:
+                                raise RuntimeError("wrong range")
+                            f.write(chunk)
+                            got[first] += len(chunk)
+                except self._RETRY:
+                    pass
+                idle = idle + 1 if got[first] == before else 0
+                if idle == 4:
+                    raise requests.exceptions.ConnectionError("shared video stopped coming")
+                if got[first] < size:
+                    time.sleep(2)
+
+        try:
+            with open(packed, "wb") as f:
+                f.truncate(total)
+            with ThreadPoolExecutor(PARTS) as pool:
+                jobs = [pool.submit(piece, i) for i in range(0, total, step)]
+                try:
+                    while True:
+                        done, waiting = wait(jobs, timeout=1, return_when=FIRST_EXCEPTION)
+                        for j in done:
+                            j.result()
+                        if progress:
+                            progress(sum(list(got.values())), total)
+                        if not waiting:
+                            break
+                except BaseException:
+                    stopped.set()
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    raise
+            with zipfile.ZipFile(packed) as zf:
+                names = [i for i in zf.infolist() if i.filename.lower().endswith(".mp4")]
+                if not names:
+                    raise RuntimeError("no video in the shared folder")
+                best = max(names, key=lambda i: i.file_size)
+                if best.file_size > MAX_SHARED_VIDEO:
+                    raise RuntimeError("shared video too large")
+                with zf.open(best) as src, open(out_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst, 1 << 20)
+        finally:
+            if os.path.exists(packed):
+                os.remove(packed)
+        return out_path
 
     def download_package_bytes(self, rec_id: str, progress=None, attempts: int = 3) -> bytes:
         """The offline recording ZIP: /<id>/output/<id>.zip?download=zip
