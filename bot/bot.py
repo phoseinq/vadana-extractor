@@ -1551,7 +1551,6 @@ async def _offload_video(rec, prog, stop):
     os.makedirs(jobs_dir, exist_ok=True)
     pkg_path = os.path.join(jobs_dir, f"{job_id}.zip")
     client = ConnectClient(rec.host, rec.token, proxy=_proxy_for(rec.host))
-    _T0[uid] = time.time()
     prog.set(L_FETCH, 0)
     data = await _fetch_package(client, rec,
                                 lambda g, t: prog.set(L_FETCH, (g / t * 25) if t else 12))
