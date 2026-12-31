@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
@@ -32,9 +33,24 @@ def init(path: str) -> None:
             ok      INTEGER,
             ts      INTEGER);
         CREATE INDEX IF NOT EXISTS links_uid_ts ON links(uid, ts);
+        CREATE TABLE IF NOT EXISTS link_log(
+            id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            uid     INTEGER,
+            url     TEXT,
+            result  TEXT,
+            ts      INTEGER);
+        CREATE TABLE IF NOT EXISTS classes(
+            key     TEXT PRIMARY KEY,
+            host    TEXT,
+            rec_id  TEXT,
+            title   TEXT,
+            course  TEXT,
+            files   TEXT,
+            at      INTEGER,
+            ts      INTEGER);
     """)
     cols = [r[1] for r in _conn.execute("PRAGMA table_info(links)").fetchall()]
-    for col in ("dl_bytes", "ul_bytes"):
+    for col in ("dl_bytes", "ul_bytes", "secs"):
         if col not in cols:
             _conn.execute(f"ALTER TABLE links ADD COLUMN {col} INTEGER DEFAULT 0")
     _conn.commit()
@@ -56,13 +72,41 @@ def touch_user(uid: int, username: str | None, name: str | None) -> None:
         _conn.commit()
 
 def add_link(uid: int, rec_id: str, host: str, token: str | None, mode: str, ok: bool,
-             dl_bytes: int = 0, ul_bytes: int = 0) -> None:
+             dl_bytes: int = 0, ul_bytes: int = 0, secs: float = 0) -> None:
     with _lock:
         _conn.execute(
-            "INSERT INTO links(uid,rec_id,host,token,mode,ok,ts,dl_bytes,ul_bytes) "
-            "VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO links(uid,rec_id,host,token,mode,ok,ts,dl_bytes,ul_bytes,secs) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
             (uid, rec_id, host or "", token or "", mode, 1 if ok else 0, int(time.time()),
-             int(dl_bytes or 0), int(ul_bytes or 0)))
+             int(dl_bytes or 0), int(ul_bytes or 0), int(secs or 0)))
+        _conn.commit()
+
+def log_link(uid: int, url: str) -> int:
+    """Every link as it was sent, session included, for testing later; admins only."""
+    with _lock:
+        cur = _conn.execute("INSERT INTO link_log(uid,url,result,ts) VALUES(?,?,?,?)",
+                            (uid, url, "", int(time.time())))
+        _conn.commit()
+        return cur.lastrowid
+
+def link_result(log_id: int | None, result: str) -> None:
+    if log_id:
+        with _lock:
+            _conn.execute("UPDATE link_log SET result=? WHERE id=?", (result[:300], log_id))
+            _conn.commit()
+
+def put_class(key: str, host: str, rec_id: str, title: str = "", course: str = "",
+              files: list | None = None, at: int | None = None) -> None:
+    """What a class is about, as far as its title and file names tell; keeps older facts."""
+    with _lock:
+        _conn.execute(
+            "INSERT INTO classes VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET "
+            "title=COALESCE(NULLIF(excluded.title,''),title), "
+            "course=COALESCE(NULLIF(excluded.course,''),course), "
+            "files=CASE WHEN excluded.files='[]' THEN files ELSE excluded.files END, "
+            "at=COALESCE(excluded.at,at), ts=excluded.ts",
+            (key, host, rec_id, title or "", course or "",
+             json.dumps(files or [], ensure_ascii=False), at, int(time.time())))
         _conn.commit()
 
 def set_ban(uid: int, banned: bool) -> None:
@@ -148,6 +192,12 @@ def _demo() -> None:
     assert recent_links(7)[0]["rec_id"] == "l92cnur34luk"
     assert search_users("swan")[0]["uid"] == 7
     assert search_users("7")[0]["uid"] == 7
+    n = log_link(7, "https://x.ir/pabc/?session=s1")
+    link_result(n, "ok")
+    assert _conn.execute("SELECT url,result FROM link_log").fetchall() == [("https://x.ir/pabc/?session=s1", "ok")]
+    put_class("k", "h", "k", "Compiler", "12", ["a.pdf"], 5)
+    put_class("k", "h", "k")
+    assert _conn.execute("SELECT title,course,files,at FROM classes").fetchone() == ("Compiler", "12", '["a.pdf"]', 5)
     set_ban(7, True)
     assert is_banned(7) is True
     set_ban(7, False)

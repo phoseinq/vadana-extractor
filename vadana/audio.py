@@ -42,7 +42,6 @@ _REMOVED_RE = re.compile(
 _ENTRY_RE = re.compile(
     r"<startTime><!\[CDATA\[(\d+)\]\]></startTime>.*?<streamName><!\[CDATA\[/?([^\]]+)\]\]>", re.S)
 
-
 def stream_windows(zf: zipfile.ZipFile) -> dict[str, int]:
     """{stream name: ms it was live in the class}, for streams whose removal was logged."""
     try:
@@ -55,7 +54,6 @@ def stream_windows(zf: zipfile.ZipFile) -> dict[str, int]:
             out[name] = max(out.get(name, 0), int(msg.group(1)) - int(start))
     return out
 
-
 def _undo_jump(data: bytes, tags: list, window_ms: int) -> bytes:
     """Pull back everything after a forward clock jump that overshoots the live window."""
     if window_ms <= 0 or len(tags) < 2:
@@ -63,7 +61,7 @@ def _undo_jump(data: bytes, tags: list, window_ms: int) -> bytes:
     stamps = [ts for _, ts, _ in tags]
     excess = stamps[-1] - window_ms
     gap, at = max((b - a, i) for i, (a, b) in enumerate(zip(stamps, stamps[1:]), 1))
-    if excess < 60_000 or gap < excess - 5000:  # packets may trail the removal a little
+    if excess < 60_000 or gap < excess - 5000:
         return data
     excess = min(excess, gap)
     out = bytearray(data)
@@ -72,7 +70,6 @@ def _undo_jump(data: bytes, tags: list, window_ms: int) -> bytes:
         out[p + 4:p + 7] = (t & 0xFFFFFF).to_bytes(3, "big")
         out[p + 7] = t >> 24 & 0xFF
     return bytes(out)
-
 
 def repair_clock(data: bytes, window_ms: int = 0) -> tuple[bytes, int, float]:
     """Re-stamp an FLV whose clock froze or jumped while it was being recorded.
@@ -112,6 +109,22 @@ def repair_clock(data: bytes, window_ms: int = 0) -> tuple[bytes, int, float]:
         clock += ms
     return bytes(out), voiced[0][0], total / 1000
 
+def sound_only(data: bytes) -> bytes:
+    """An FLV with nothing but its sound packets; b"" when it holds no sound.
+    A microphone that stays quiet at first writes only status notes, and ffmpeg gives
+    up looking for sound among them and refuses the whole mix."""
+    if data[:3] != b"FLV":
+        return b""
+    pos = int.from_bytes(data[5:9], "big") + 4
+    head, out = data[:pos], []
+    while pos + 11 <= len(data):
+        size = int.from_bytes(data[pos + 1:pos + 4], "big")
+        end = pos + 11 + size + 4
+        if data[pos] == 8 and size > 1:
+            out.append(data[pos:end])
+        pos = end
+    return head + b"".join(out) if out else b""
+
 def first_audio_ms(data: bytes) -> int:
     """Clock value of the first sound in an FLV; ffmpeg drops it, so the offset needs it."""
     pos = int.from_bytes(data[5:9], "big") + 4 if data[:3] == b"FLV" else len(data)
@@ -121,7 +134,6 @@ def first_audio_ms(data: bytes) -> int:
             return int.from_bytes(data[pos + 4:pos + 7], "big") | data[pos + 7] << 24
         pos += 11 + size + 4
     return 0
-
 
 def _xml_total_seconds(zf, flv_names) -> float:
     """Total audio duration from the cameraVoip XML metadata (FLV ffprobe says N/A)."""
@@ -144,10 +156,15 @@ def extract_audio(zf: zipfile.ZipFile, workdir: str, out_path: str, progress=Non
     os.makedirs(workdir, exist_ok=True)
     local, windows = [], stream_windows(zf)
     for s in segs:
+        data = sound_only(repair_clock(zf.read(s), windows.get(s[:-4], 0))[0])
+        if not data:
+            continue
         p = os.path.join(workdir, os.path.basename(s))
         with open(p, "wb") as f:
-            f.write(repair_clock(zf.read(s), windows.get(s[:-4], 0))[0])
+            f.write(data)
         local.append(p)
+    if not local:
+        return None
     total = _xml_total_seconds(zf, segs)
 
     cmd = ["ffmpeg", "-y", "-loglevel", "error"]

@@ -409,6 +409,7 @@ def _capabilities(zf: zipfile.ZipFile) -> dict:
         "ppt": [p.name for p in pres],
         "wb": d["code"] == "wb_ok",
         "files": bool(shared),
+        "names": sorted({name for _, name in shared} | {p.name for p in pres if p.name}),
         "video": bool(has_audio and (has_visual or not d["has_indexstream"])),
         "audio": has_audio,
         "title": (pres[0].name if pres else None),
@@ -608,11 +609,27 @@ def _video_thumb(mp4_path, out_jpg):
     except Exception:
         return None
 
+def _video_shape(path) -> dict:
+    """width, height and duration as sendVideo wants them; {} when unreadable."""
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=width,height:format=duration", "-of", "json", path],
+                           capture_output=True, text=True, timeout=60)
+        info = json.loads(r.stdout)
+        s = info["streams"][0]
+        return {"width": int(s["width"]), "height": int(s["height"]),
+                "duration": int(float(info["format"]["duration"]))}
+    except Exception:
+        return {}
+
 def _cover(path, out_jpg):
-    """First page of a PDF, or the picture itself, as a Telegram thumbnail; else None."""
+    """First page of a PDF or frame of a video, or the picture itself, as a Telegram
+    thumbnail; else None."""
     try:
         from PIL import Image
         ext = os.path.splitext(path)[1].lower()
+        if ext in VIDEO_EXTS:
+            return _video_thumb(path, out_jpg)
         if ext == ".pdf":
             import pymupdf
             with pymupdf.open(path) as doc:
@@ -706,7 +723,13 @@ def _full_link(rec) -> str:
     base = f"{rec.host}/{rec.rec_id}/"
     return f"{base}?session={rec.token}" if rec.token else base
 
-async def _archive(path, thumb=None, uid=None, link=None, name=None):
+_T0: dict[int, float] = {}
+
+def _took(uid, where="") -> str:
+    """Build time for the storage channel; people never see it."""
+    return f"⏱ ساخت: {_fmt(time.time() - _T0.get(uid, time.time()))}" + (f" · {where}" if where else "")
+
+async def _archive(path, thumb=None, uid=None, link=None, name=None, took=None):
     """Upload a local file to the storage channel once; return (file_id, is_video).
     The thumbnail (first page/frame) is baked in here, so it rides along with the
     file_id on every later re-send — no need to re-attach it.
@@ -728,10 +751,13 @@ async def _archive(path, thumb=None, uid=None, link=None, name=None):
                    f"<a href=\"tg://openmessage?user_id={uid}\">Android</a>")
         if link:
             caption += f"\n🔗 {html.escape(link)}"
+        if took:
+            caption += f"\n{html.escape(took)}"
     th = FSInputFile(thumb) if thumb and os.path.exists(thumb) else None
     if os.path.splitext(path)[1].lower() in VIDEO_EXTS:
         msg = await bot.send_video(config.STORAGE_CHANNEL, FSInputFile(path, filename=name), caption=caption,
                                    parse_mode="HTML", supports_streaming=True, thumbnail=th,
+                                   **await asyncio.to_thread(_video_shape, path),
                                    request_timeout=1800)
         return msg.video.file_id, True
     msg = await bot.send_document(config.STORAGE_CHANNEL, FSInputFile(path, filename=name), caption=caption,
@@ -740,15 +766,27 @@ async def _archive(path, thumb=None, uid=None, link=None, name=None):
 
 _LOOK = "2"
 
+async def _fetch_back(fid, path):
+    """Download a stored file. A self-hosted Bot API server in local mode leaves it on
+    this disk, whatever its size; otherwise it comes from the cloud API, up to 20 MB."""
+    try:
+        got = (await bot.get_file(fid, request_timeout=900)).file_path or ""
+    except Exception:
+        got = ""
+    if os.path.isabs(got) and os.path.exists(got):
+        await asyncio.to_thread(shutil.move, got, path)
+        return
+    async with Bot(config.BOT_TOKEN).context() as cloud:
+        await asyncio.wait_for(cloud.download(fid, destination=path), 60)
+
 async def _refresh_look(rec, uid, fid, name) -> str:
     """Give a file from the old archive its cover and name: fetch it back from
-    Telegram and store it again. Any trouble (over 20 MB, network) keeps the old one."""
+    Telegram and store it again. Any trouble keeps the old one."""
     tmp = os.path.join(config.WORK_DIR, f"look_{uuid.uuid4().hex}")
     try:
         os.makedirs(tmp, exist_ok=True)
         path = os.path.join(tmp, "f" + os.path.splitext(name)[1].lower())
-        async with Bot(config.BOT_TOKEN).context() as cloud:
-            await asyncio.wait_for(cloud.download(fid, destination=path), 60)
+        await _fetch_back(fid, path)
         thumb = await asyncio.to_thread(_cover, path, os.path.join(tmp, "t.jpg"))
         return (await _archive(path, thumb, uid, _full_link(rec), name))[0]
     except Exception as e:
@@ -1031,26 +1069,37 @@ async def handle_link(m: Message):
     uid = m.from_user.id
     REPORTS.cancel(uid)
     link = LINK_RE.search(m.text).group(0)
+    log_id = _db_try(db.log_link, uid, link)
     if BBB_RE.search(link):
+        _db_try(db.link_result, log_id, "bigbluebutton")
         await m.reply("❌ این لینک برای BigBlueButton است\n\nربات فقط کلاس‌های Adobe Connect را می‌خواند.")
         return
     rec = parse_recording_url(link)
     if not is_valid_recording(rec):
+        _db_try(db.link_result, log_id, "incomplete")
         await m.reply("❌ لینک کامل نیست\n\nضبط کلاس را باز کنید و آدرس بالای مرورگر را کامل کپی کنید.")
         return
     if uid in ACTIVE_USERS:
         q = WAITING.setdefault(uid, deque())
         if len(q) >= MAX_WAITING:
+            _db_try(db.link_result, log_id, "queue full")
             await m.reply(f"⚠️ {fa(MAX_WAITING)} لینک در نوبت دارید؛ آماده که شدند بقیه را بفرستید.")
             return
-        q.append((m, rec))
+        q.append((m, rec, log_id))
         await m.reply("🕓 لینک رسید؛ بعد از کار فعلی سراغش می‌روم.")
         return
-    _start_link(m, rec, uid)
+    _start_link(m, rec, log_id, uid)
 
-def _start_link(m, rec, uid):
+def _db_try(fn, *args, **kw):
+    """The log is for us: trouble with it must not stop the user."""
+    try:
+        return fn(*args, **kw)
+    except Exception as e:
+        log.warning("link log failed: %s", type(e).__name__)
+
+def _start_link(m, rec, log_id, uid):
     ACTIVE_USERS.add(uid)
-    ACTIVE_TASKS[uid] = asyncio.create_task(_run_analyze(m, rec, uid))
+    ACTIVE_TASKS[uid] = asyncio.create_task(_run_analyze(m, rec, uid, log_id))
 
 def _next_link(uid):
     """A job of this user ended: read the next link they sent meanwhile."""
@@ -1060,7 +1109,7 @@ def _next_link(uid):
     if not q:
         WAITING.pop(uid, None)
 
-async def _run_analyze(m, rec, uid):
+async def _run_analyze(m, rec, uid, log_id=None):
     """Read the class once, then show only the outputs it actually has."""
     try:
         status = await m.reply("🔎 در حال خواندن کلاس…")
@@ -1103,6 +1152,10 @@ async def _run_analyze(m, rec, uid):
                     log.warning("ppt probe failed [rec=%s]: %s", rec.key, e)
         stop.set(); await poller
         _recall_put(rec)
+        about = STORE["meta"].get(rec.key, {})
+        _db_try(db.put_class, rec.key, rec.host, rec.rec_id, about.get("name", ""),
+                about.get("course", ""), caps.get("names"), about.get("at"))
+        _db_try(db.link_result, log_id, "ok " + rec.key)
         kb = _caps_keyboard(rec.key, caps, uid)
         if not kb.inline_keyboard:
             await status.edit_text("ℹ️ این کلاس چیزی برای دانلود ندارد.")
@@ -1116,6 +1169,7 @@ async def _run_analyze(m, rec, uid):
             log.info("link refused [host=%s rec=%s uid=%s]: %s", rec.host, rec.rec_id, uid, e)
         else:
             log.error("analyze failed [rec=%s uid=%s]\n%s", rec.key, uid, traceback.format_exc())
+        _db_try(db.link_result, log_id, f"{type(e).__name__}: {e}" if isinstance(e, LinkProblem) else type(e).__name__)
         markup = None
         if _is_transient(e):
             _retry_put(uid, m.chat.id, rec, "analyze", "all")
@@ -1164,6 +1218,7 @@ def _track_dl(uid, t):
 async def _run_job(m, rec, mode, uid):
     ok = False
     _BYTES[uid] = {"dl": 0, "ul": 0}
+    _T0[uid] = began = time.time()
     log.info("job start: uid=%s mode=%s rec=%s", uid, mode, rec.key)
     try:
         if rec.host not in _ROUTES:
@@ -1211,7 +1266,7 @@ async def _run_job(m, rec, mode, uid):
         try:
             b = _BYTES.pop(uid, {})
             db.add_link(uid, rec.rec_id, rec.host, rec.token, mode, ok,
-                        b.get("dl", 0), b.get("ul", 0))
+                        b.get("dl", 0), b.get("ul", 0), time.time() - began)
         except Exception:
             pass
         ACTIVE_USERS.discard(uid)
@@ -1250,6 +1305,7 @@ async def do_files(m, rec, ftype, uid):
             async with SLIDES_SEM:
                 shutil.rmtree(tmp, ignore_errors=True)
                 client = ConnectClient(rec.host, rec.token, proxy=_proxy_for(rec.host))
+                _T0[uid] = time.time()
                 prog.set(L_FETCH, 0)
                 zf = await _open_package_cached(client, rec,
                                          lambda g, t: (_track_dl(uid, t), prog.set(L_FETCH, (g / t * 70) if t else 35)))
@@ -1271,10 +1327,11 @@ async def do_files(m, rec, ftype, uid):
             if len(saved) <= len(known or []):
                 saved, manifest = [], list(known)
             allf = sorted(saved)
+            took = _took(uid)
             for i, p in enumerate(allf, 1):
                 await status.edit_text(f"📤 در حال آماده‌سازی فایل {fa(i)} از {fa(len(allf))}…")
                 th = await asyncio.to_thread(_cover, p, os.path.join(tmp, "_cover.jpg"))
-                fid, isv = await _archive(p, th, uid, _full_link(rec))
+                fid, isv = await _archive(p, th, uid, _full_link(rec), took=took)
                 manifest.append({"name": os.path.basename(p), "cat": category_of(p), "fid": fid, "v": isv})
             if len(manifest) < shared:
                 STORE.setdefault("partial", {})[rec.key] = time.time()
@@ -1351,6 +1408,7 @@ async def do_ppt(m, rec, uid):
             shutil.rmtree(work, ignore_errors=True)
             os.makedirs(work, exist_ok=True)
             client = ConnectClient(rec.host, rec.token, proxy=_proxy_for(rec.host))
+            _T0[uid] = time.time()
             prog.set(L_FETCH, 0)
             zf = await _open_package_cached(client, rec,
                                             lambda g, t: (_track_dl(uid, t), prog.set(L_FETCH, (g / t * 25) if t else 12)))
@@ -1383,7 +1441,7 @@ async def do_ppt(m, rec, uid):
         sz = os.path.getsize(out)
         _meta_put(rec.key, date=_today_fa(), size=sz)
         _BYTES.setdefault(uid, {})["ul"] = sz
-        fid, _ = await _archive(out, os.path.join(work, "thumb.jpg"), uid, _full_link(rec))
+        fid, _ = await _archive(out, os.path.join(work, "thumb.jpg"), uid, _full_link(rec), took=_took(uid))
         _store_put("ppt", rec.key, fid)
         sent = await _send_fid(m, fid, False, _caption("📊 پاورپوینت کلاس", rec.key),
                         markup=_report_kb(rec.key))
@@ -1429,6 +1487,7 @@ async def do_whiteboard(m, rec, uid):
             shutil.rmtree(work, ignore_errors=True)
             os.makedirs(work, exist_ok=True)
             client = ConnectClient(rec.host, rec.token, proxy=_proxy_for(rec.host))
+            _T0[uid] = time.time()
             prog.set(L_FETCH, 0)
             zf = await _open_package_cached(client, rec,
                                      lambda g, t: (_track_dl(uid, t), prog.set(L_FETCH, (g / t * 72) if t else 35)))
@@ -1445,7 +1504,8 @@ async def do_whiteboard(m, rec, uid):
         sz = os.path.getsize(tmp)
         _meta_put(rec.key, date=_today_fa(), size=sz)
         _BYTES.setdefault(uid, {})["ul"] = sz
-        fid, _ = await _archive(tmp, thumb, uid, _full_link(rec), _file_name(rec.key, "Whiteboard", ".pdf"))
+        fid, _ = await _archive(tmp, thumb, uid, _full_link(rec),
+                                _file_name(rec.key, "Whiteboard", ".pdf"), _took(uid))
         _look_done("wb", rec.key)
         _store_put("wb", rec.key, fid)
         sent = await _send_fid(m, fid, False, _caption("📝 وایت‌برد کلاس", rec.key),
@@ -1491,6 +1551,7 @@ async def _offload_video(rec, prog, stop):
     os.makedirs(jobs_dir, exist_ok=True)
     pkg_path = os.path.join(jobs_dir, f"{job_id}.zip")
     client = ConnectClient(rec.host, rec.token, proxy=_proxy_for(rec.host))
+    _T0[uid] = time.time()
     prog.set(L_FETCH, 0)
     data = await _fetch_package(client, rec,
                                 lambda g, t: prog.set(L_FETCH, (g / t * 25) if t else 12))
@@ -1540,6 +1601,12 @@ async def do_video(m, rec, uid):
         RECENT_JOBS.note(uid, rec.key, src="archive",
                          builder=meta.get("vbuilder", "—"), out=meta.get("vout", "—"))
         await status.edit_text("📤 در حال ارسال…")
+        if _look_old("video", rec.key):
+            fresh = await _refresh_look(rec, uid, fid, _file_name(rec.key, "Class video", ".mp4"))
+            if fresh != fid:
+                fid = fresh
+                _look_done("video", rec.key)
+                _store_put("video", rec.key, fid)
         if await _send_fid(m, fid, True, _caption("🎬 ویدیوی کلاس", rec.key, with_dur=True),
                            markup=_report_kb(rec.key)):
             await _finish(status)
@@ -1576,6 +1643,7 @@ async def do_video(m, rec, uid):
                 shutil.rmtree(work, ignore_errors=True)
                 os.makedirs(work, exist_ok=True)
                 client = ConnectClient(rec.host, rec.token, proxy=_proxy_for(rec.host))
+                _T0[uid] = time.time()
                 prog.set(L_FETCH, 0)
                 zf = await _open_package_cached(client, rec,
                                          lambda g, t: (_track_dl(uid, t), prog.set(L_FETCH, (g / t * 30) if t else 15)))
@@ -1620,7 +1688,9 @@ async def do_video(m, rec, uid):
         _BYTES.setdefault(uid, {})["ul"] = sz
         th = await asyncio.to_thread(_video_thumb, tmp_out, thumb)
         fid, _ = await _archive(tmp_out, th, uid, _full_link(rec),
-                                _file_name(rec.key, "Class video", ".mp4"))
+                                _file_name(rec.key, "Class video", ".mp4"),
+                                _took(uid, "نود" if node_mp4 else "سرور"))
+        _look_done("video", rec.key)
         _store_put("video", rec.key, fid)
         if uid not in config.ADMINS:
             _video_inc(uid)

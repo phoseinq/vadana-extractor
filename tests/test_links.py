@@ -70,7 +70,7 @@ def test_in_iran(monkeypatch):
 
 
 @pytest.mark.parametrize("title,info", [
-    ("vdns1798711200c18561rm101_0", {"at": 1798711200}), ("جلسه 1", {"name": "جلسه 1"}),
+    ("vdns1798711200c18561rm101_0", {"at": 1798711200, "course": "18561"}), ("جلسه 1", {"name": "جلسه 1"}),
     ("Adobe Connect Central Login", {}), ("Not Found", {})])
 def test_class_info(monkeypatch, title, info):
     page = f"<html><title>\n {title} </title></html>".encode()

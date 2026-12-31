@@ -13,9 +13,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageStat
 from .ink import refine
 
 NATIVE_W, NATIVE_H = 800, 600
-# Strokes over a shared document are stored in that document's own page points, so the
-# page size decides where they land. Common sizes, for when the PDF itself is not at hand.
-SMALL_DOCS = ((362.8, 272.1), (453.5, 255.1))                       # LaTeX beamer 4:3, 16:9
+SMALL_DOCS = ((362.8, 272.1), (453.5, 255.1))
 LARGE_DOCS = ((960, 540), (841.9, 595.3), (595.3, 841.9), (612, 792), (1280, 720))
 STROKE_WIDTH_MUL = 1.0
 FONT_CANDIDATES = (
@@ -59,9 +57,9 @@ class Whiteboard:
     final: dict
     events: list
     nav: list = field(default_factory=list)
-    canvas: dict = field(default_factory=dict)   # board id -> (width, height), height always NATIVE_H
-    docs: set = field(default_factory=set)       # board ids that annotate a shared document
-    shown: list = field(default_factory=list)    # [(time_ms, board id on screen)]
+    canvas: dict = field(default_factory=dict)
+    docs: set = field(default_factory=set)
+    shown: list = field(default_factory=list)
 
     def size(self, page) -> tuple[float, float]:
         key = page[0] if isinstance(page, tuple) else page
@@ -135,7 +133,7 @@ def _figure(kind: str, nv: str, s: Shape, w: float, h: float) -> Shape:
         turn = [2 * math.pi * i / 72 for i in range(73)]
         s.pts = [at(0.5 + 0.5 * math.cos(a), 0.5 + 0.5 * math.sin(a)) for a in turn]
     fill = _num(nv, "fillCol", -1)
-    if 0 <= fill <= 0xFFFFFF:                    # larger values mean "no fill"
+    if 0 <= fill <= 0xFFFFFF:
         s.fill = _color(fill)
     return s
 
@@ -151,8 +149,6 @@ def _parse_shape(nv: str, t: int) -> Shape | None:
 
     if kind in ("line", "rectangle", "ellipse"):
         return _figure(kind, nv, Shape("figure", depth, t, x=bx, y=by), bw, bh)
-    # "newpencil" is the ordinary pen of newer Connect versions; its stored alpha (0.04) is
-    # a brush setting, not how faint the line looked, so alpha is ignored on purpose
     if kind in ("pencil", "pen", "newpencil"):
         block = re.search(r"<pts>(.*?)</pts>", nv, re.S)
         rel = _PT_RE.findall(block.group(1)) if block else []
@@ -388,7 +384,7 @@ def render_page(shapes, scale: int = 2, label: str | None = None, ss: int = 2,
         ImageDraw.Draw(im).text((8, 8), label, fill=(210, 210, 210), font=_font(20))
     return im
 
-WIPE_STROKES = 15          # fewer than this is a correction, not a cleaned board
+WIPE_STROKES = 15
 WIPE_GAP_MS = 10_000
 
 def _ink_key(s: Shape):
@@ -461,9 +457,9 @@ def pdf_backgrounds(pdf_paths, page_keys) -> dict:
             continue
         try:
             n = doc.page_count
-            if all(0 <= num < n for num in nums):          # board page number == PDF page
+            if all(0 <= num < n for num in nums):
                 return {key: _render(doc, num) for key, num in zip(page_keys, nums)}
-            if n == len(page_keys):                          # whole-doc 1:1 by order
+            if n == len(page_keys):
                 return {key: _render(doc, i) for i, key in enumerate(page_keys)}
         finally:
             doc.close()
@@ -592,7 +588,36 @@ def load_pointer(zf: zipfile.ZipFile) -> list[tuple[int, float, float, bool]]:
     out.sort()
     return out
 
-FOOTER = 16                 # strip under each printed page for the time it was written
+_CURSOR_RE = re.compile(r"<(x|y)><!\[CDATA\[([\d.-]+)\]\]></\1>")
+CURSOR_REST_MS = 20_000
+
+def load_cursor(zf: zipfile.ZipFile) -> list[tuple[int, float, float, bool]]:
+    """Pointer track of the screen shares: [(time_ms, x, y, visible)] in pixels of the
+    shared picture. Connect keeps the pointer out of the picture and sends it on its
+    own, twice a second while it moves and every 10 s while it rests."""
+    seen: list[tuple[int, float, float]] = []
+    for name in sorted(n for n in zf.namelist() if re.fullmatch(r"ftcontent\d+\.xml", n)):
+        xml = zf.read(name).decode("utf-8", "replace")
+        if "handleRecordingCursorDataMessage" not in xml:
+            continue
+        for t_str, body in _MSG_RE.findall(xml):
+            if "handleRecordingCursorDataMessage" in body:
+                at = dict(_CURSOR_RE.findall(body))
+                if "x" in at and "y" in at:
+                    seen.append((int(t_str), float(at["x"]), float(at["y"])))
+    seen.sort(key=lambda e: e[0])
+    out: list[tuple[int, float, float, bool]] = []
+    for t, x, y in seen:
+        if out and (out[-1][1], out[-1][2]) == (x, y):
+            continue
+        if out and t - out[-1][0] > CURSOR_REST_MS:
+            out.append((out[-1][0] + CURSOR_REST_MS, out[-1][1], out[-1][2], False))
+        out.append((t, x, y, (x, y) != (0.0, 0.0)))
+    if out:
+        out.append((out[-1][0] + CURSOR_REST_MS, out[-1][1], out[-1][2], False))
+    return out
+
+FOOTER = 16
 
 def clock(ms) -> str:
     s = max(0, int(ms // 1000))
@@ -651,7 +676,7 @@ def _ink_vectors(page, s: Shape) -> None:
     else:
         if s.kind == "figure" or len(pts) == 2:
             shape.draw_polyline(pts)
-        else:                                    # the same Catmull-Rom curve as _smooth()
+        else:
             for i in range(len(pts) - 1):
                 before, after = pts[max(0, i - 1)], pts[min(len(pts) - 1, i + 2)]
                 shape.draw_bezier(pts[i], pts[i] + (pts[i + 1] - before) / 6,
@@ -710,18 +735,18 @@ def _title(doc, number: int) -> str:
             if len(text) > 3 and line["bbox"][1] < page.rect.height / 2 and big > size + 0.5:
                 best, size = text, big
     if any(ord(ch) < 32 or 0xE000 <= ord(ch) <= 0xF8FF or ch == "\ufffd" for ch in best):
-        return ""                                # a font without a readable text layer
+        return ""
     return best if len(best) <= 40 else best[:39].rstrip() + "…"
 
 def chapters(nav, documents, end_ms: int, limit: int = 12) -> list[tuple[int, str]]:
     """[(time_ms, name)] for the pages that stayed on screen, at most `limit` of them."""
     steps = [e for i, e in enumerate(nav) if i == 0 or nav[i - 1][1] != e[1]]
-    kept: list = []                              # [time, page, how long it stayed]
+    kept: list = []
     for i, (t, page) in enumerate(steps):
         stay = (steps[i + 1][0] if i + 1 < len(steps) else end_ms) - t
         if stay < 20_000:
             continue
-        if kept and kept[-1][1] == page:         # back after a glance at another page
+        if kept and kept[-1][1] == page:
             kept[-1][2] += stay
         else:
             kept.append([t, page, stay])

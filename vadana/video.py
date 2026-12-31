@@ -1,18 +1,19 @@
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
 import re
 import subprocess
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image, ImageDraw
 
 from . import whiteboard as wb_mod
 from .whiteboard import Whiteboard, NATIVE_W, NATIVE_H
 
-# Connect's codec leaves a hiss above ~6 kHz on every word. Tame it, close the gate behind
-# the voice, and only then level the volume, or the leveller lifts the hiss at word ends.
 DENOISE_AF = os.environ.get(
     "AUDIO_DENOISE",
     "highpass=f=85,afftdn=nr=12:nf=-25,lowpass=f=7500,treble=g=-8:f=5500:w=0.7,"
@@ -76,7 +77,7 @@ class _Sheet:
     def frame(self, canvas: Image.Image) -> Image.Image:
         if self.dirty is not None:
             x0, y0, x1, y1 = self.dirty
-            a0, b0 = max(0, x0 - self.PAD), max(0, y0 - self.PAD)       # margin for the filter
+            a0, b0 = max(0, x0 - self.PAD), max(0, y0 - self.PAD)
             a1, b1 = min(self.size[0], x1 + self.PAD), min(self.size[1], y1 + self.PAD)
             fx, fy = canvas.width / self.size[0], canvas.height / self.size[1]
             part = canvas.resize((a1 - a0, b1 - b0), Image.LANCZOS, box=(a0 * fx, b0 * fy, a1 * fx, b1 * fy))
@@ -141,10 +142,8 @@ def _vcodec_args() -> list:
     return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "26"]
 
 KEEP_CANVASES = 6
-# All frames of a video must share one format. Screen-share pictures are photo-like and
-# fill the disk as PNG (GBs per lecture), so a lecture that has any is built from JPEG.
 SAVE_AS = {"png": {"compress_level": 1}, "jpg": {"quality": 95, "subsampling": 2}}
-STILL_SECONDS = 2.0        # a still picture is repeated this often, so seeking stays exact
+STILL_SECONDS = 5.0
 KEYFRAME_SECONDS = 60
 
 def _ink_box(s, scale):
@@ -152,7 +151,7 @@ def _ink_box(s, scale):
     if not s.pts or not all(math.isfinite(v) for p in s.pts for v in p):
         return None
     xs, ys = [p[0] * scale for p in s.pts], [p[1] * scale for p in s.pts]
-    pad = (s.width + 4) * scale + 0.15 * max(max(xs) - min(xs), max(ys) - min(ys))   # curve overshoot
+    pad = (s.width + 4) * scale + 0.15 * max(max(xs) - min(xs), max(ys) - min(ys))
     return (min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad)
 
 def _blank(scale):
@@ -194,7 +193,7 @@ def build_frames(wb: Whiteboard, frames_dir: str, scale: int = 2, max_fps: float
         clean = page_blank[page]
         return clean.copy() if clean is not None else Image.new("RGB", dims(page), "white")
 
-    page_blank: dict = {}          # the document page under the ink, kept for erasing
+    page_blank: dict = {}
     page_canvas: dict[int, Image.Image] = {}
     page_sheet: dict = {}
     page_shapes: dict[int, dict] = {}
@@ -203,13 +202,13 @@ def build_frames(wb: Whiteboard, frames_dir: str, scale: int = 2, max_fps: float
     def ensure(page):
         page_shapes.setdefault(page, {})
         if page not in page_canvas:
-            if len(page_canvas) >= KEEP_CANVASES:      # a page is ~25 MB; redraw it if it returns
+            if len(page_canvas) >= KEEP_CANVASES:
                 old = next(iter(page_canvas))
                 del page_canvas[old], page_draw[old], page_blank[old]
                 page_sheet.pop(old, None)
             repaint(page)
         else:
-            page_canvas[page] = page_canvas.pop(page)  # most recently used goes last
+            page_canvas[page] = page_canvas.pop(page)
 
     def repaint(page):
         page_canvas[page] = fresh(page)
@@ -361,6 +360,38 @@ def _pdf_page_changes(nav, min_show_ms=800):
             out.append((t, p))
     return out or changes[-1:]
 
+def _picture_size(path) -> tuple[int, int] | None:
+    """Width and height of a video file's picture."""
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=width,height", "-of", "csv=p=0", path],
+                           capture_output=True, text=True, timeout=60)
+        w, h = r.stdout.split()[0].split(",")[:2]
+        return (int(w), int(h)) if int(w) and int(h) else None
+    except Exception:
+        return None
+
+def _laser_input(work_dir, si, cursor, start, dur, size, out_w, out_h):
+    """The presenter's pointer over a screen share, for ffmpeg to draw while it reads the
+    share: (dot picture, sendcmd script), names relative to work_dir. None: no pointer."""
+    track = [(t / 1000.0 - start, x, y, v) for t, x, y, v in cursor if start <= t / 1000.0 < start + dur]
+    if not size or not any(v for *_, v in track):
+        return None
+    r = max(7, out_w // 150)
+    dot = Image.new("RGBA", (8 * r, 8 * r))
+    dr = ImageDraw.Draw(dot)
+    dr.ellipse([0, 0, 8 * r - 1, 8 * r - 1], fill=(255, 45, 45, 70))
+    dr.ellipse([2 * r, 2 * r, 6 * r, 6 * r], fill=(220, 0, 0, 235))
+    names = f"laser{si}.png", f"laser{si}.txt"
+    dot.resize((4 * r, 4 * r), Image.LANCZOS).save(os.path.join(work_dir, names[0]))
+    k = min(out_w / size[0], out_h / size[1])
+    ox, oy = (out_w - size[0] * k) / 2, (out_h - size[1] * k) / 2
+    with open(os.path.join(work_dir, names[1]), "w", encoding="ascii") as f:
+        for t, x, y, v in track:
+            px, py = (ox + x * k - 2 * r, oy + y * k - 2 * r) if v else (-999, -999)
+            f.write(f"{t:.3f} overlay@laser x {px:.0f}, overlay@laser y {py:.0f};\n")
+    return names
+
 def pdf_content_frames(pdf_paths, nav, pointer, frames_dir, out_w, out_h, ext: str = "png"):
     """Frames for an Adobe "Share PDF" pod: render the shared PDF's pages and overlay
     the presenter's laser pointer (a moving dot) where they pointed. Emits a frame at
@@ -445,8 +476,6 @@ def make_media_video(zf, work_dir, out_path, pdf_paths=None, scale: int = 2, pro
 
     per = max(2.0, dur / len(pages)) if dur else 4.0
     frames = [(i * per, p) for i, p in enumerate(pages)]
-    # hold the last page to the audio end, else mux's -shortest truncates the whole
-    # video to the final frame's ~3s tail and throws away the rest of the lecture audio
     if dur and frames[-1][0] < dur:
         frames.append((dur, pages[-1]))
     rep("encode", 82)
@@ -472,6 +501,12 @@ def _static_silent(frames, audio_path, has_shares) -> bool:
         return False
     return (frames[-1][0] - frames[0][0]) < 2.0
 
+def _reopen(zf):
+    """A second handle on the same package, whether it is on disk or in memory."""
+    if zf.filename and os.path.exists(zf.filename):
+        return zipfile.ZipFile(zf.filename)
+    return zipfile.ZipFile(io.BytesIO(zf.fp.getvalue())) if isinstance(zf.fp, io.BytesIO) else zf
+
 def make_full_video(zf, work_dir, out_path, scale: int = 2, max_fps: float = 4.0, progress=None,
                     pdf_paths=None, out_w: int = 2560, out_h: int = 1440):
     """Mixed recording -> one 16:9 MP4 on the master timeline: the whiteboard
@@ -493,8 +528,6 @@ def make_full_video(zf, work_dir, out_path, scale: int = 2, max_fps: float = 4.0
     try:
         idx = zf.read("indexstream.xml").decode("utf-8", "replace")
     except KeyError:
-        # new-style package (raw FLVs, no XML manifests): nothing renderable is
-        # discoverable — the caller falls back to the lecture audio (FLV-based)
         return None
     streams = tl.parse_streams(idx)
     shares = [s for s in streams if s["type"] == "screenshare"]
@@ -510,15 +543,14 @@ def make_full_video(zf, work_dir, out_path, scale: int = 2, max_fps: float = 4.0
     ext = "jpg" if shares else "png"
 
     rep("audio", 10)
-    audio_path = tl.build_master_audio(zf, streams, work_dir, os.path.join(work_dir, "master.flac"))
+    pool = ThreadPoolExecutor(1)
+    mixing = pool.submit(tl.build_master_audio, _reopen(zf), streams, work_dir,
+                         os.path.join(work_dir, "master.flac"))
+    pool.shutdown(wait=False)
 
     rep("render", 22)
     wb_frames, marks = [], []
     if wb.has_ink:
-        # the whiteboard's own page-flip list is sparse (only moments the prof drew);
-        # the shared document's currentPage timeline is far richer and starts earlier.
-        # Drive the on-screen page from it so every page the prof showed appears (no
-        # blank start, no stuck page), with the strokes drawn on the right page.
         if pdf_nav and pdf_paths:
             wb.add_document_nav(pdf_nav)
         backgrounds = wb_mod.attach_documents(wb, pdf_paths, {pk for _, pk in wb.nav})
@@ -532,6 +564,7 @@ def make_full_video(zf, work_dir, out_path, scale: int = 2, max_fps: float = 4.0
     ss_dir = os.path.join(work_dir, "ss")
     os.makedirs(ss_dir, exist_ok=True)
     windows, ss_frames = [], []
+    cursor = wb_mod.load_cursor(zf) if shares else []
     for si, s in enumerate(shares):
         rep("render", 62 + int(14 * si / max(1, len(shares))))
         flv = s["name"] + ".flv"
@@ -545,12 +578,16 @@ def make_full_video(zf, work_dir, out_path, scale: int = 2, max_fps: float = 4.0
         start = s["start_ms"] / 1000.0
         dur = _meta_seconds(zf, s["name"] + ".xml") or 60.0
         pat = os.path.join(ss_dir, f"{si}_%05d.{ext}")
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", p, "-vf",
-                        f"fps=1,scale={OUT_W}:{OUT_H}:force_original_aspect_ratio=decrease,"
-                        f"pad={OUT_W}:{OUT_H}:(ow-iw)/2:(oh-ih)/2:color=black,"
-                        "mpdecimate=hi=64*6:lo=64*3:frac=0.02",     # a still screen is one picture
+        fit = (f"fps=1,scale={OUT_W}:{OUT_H}:force_original_aspect_ratio=decrease,"
+               f"pad={OUT_W}:{OUT_H}:(ow-iw)/2:(oh-ih)/2:color=black")
+        still = "mpdecimate=hi=64*6:lo=64*3:frac=0.02"
+        dot = _laser_input(work_dir, si, cursor, start, dur, _picture_size(p), OUT_W, OUT_H)
+        look = (["-i", dot[0], "-filter_complex", f"[0:v]{fit},sendcmd=f={dot[1]}[s];"
+                 f"[s][1:v]overlay@laser=x=-999:y=-999:eof_action=repeat,{still}"]
+                if dot else ["-vf", f"{fit},{still}"])
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", os.path.abspath(p), *look,
                         "-fps_mode", "passthrough", "-frame_pts", "1", "-q:v", "2",
-                        pat], check=False)
+                        os.path.abspath(pat)], check=False, cwd=work_dir)
         shots = sorted(f for f in os.listdir(ss_dir) if f.startswith(f"{si}_"))
         for name in shots:
             ss_frames.append((start + int(name[len(f"{si}_"):-4]), os.path.join(ss_dir, name)))
@@ -581,6 +618,7 @@ def make_full_video(zf, work_dir, out_path, scale: int = 2, max_fps: float = 4.0
         frames.append((0.0, blank))
     frames.sort(key=lambda f: f[0])
 
+    audio_path = mixing.result()
     if _static_silent(frames, audio_path, bool(shares)):
         return None
 
@@ -603,10 +641,10 @@ def _mux_timed(frames, audio_path, out_path, workdir, master_s, progress=None, c
             "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-fps_mode", "vfr", "-movflags", "+faststart",
             "-force_key_frames", f"expr:gte(t,n_forced*{KEYFRAME_SECONDS})", "-t", f"{master_s:.3f}"]
     if audio_path:
-        cmd += ["-c:a", "aac", "-b:a", "96k"]
+        cmd += ["-c:a", "aac", "-aac_coder", "fast", "-b:a", "64k"]
         if DENOISE_AF:
             cmd += ["-af", DENOISE_AF]
-    if chapters:                                 # the bot reads them back for the caption
+    if chapters:
         cmd += ["-metadata", "comment=" + json.dumps({"chapters": chapters}, ensure_ascii=False)]
     cmd += [out_path]
     with open(os.path.join(workdir, "ffmpeg.err"), "w") as errf:

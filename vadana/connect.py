@@ -8,6 +8,7 @@ import re
 import socket
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlparse, parse_qs
 
@@ -32,6 +33,8 @@ def _public_host(host: str) -> bool:
 _PORTS = {None, 80, 443, 8080, 8443}
 MAX_PACKAGE = 900 * 1024 * 1024
 MAX_UNPACKED = 6 * 1024 ** 3
+CONNECT_S = 5
+PARTS, PARALLEL_FROM = 4, 6 * 1024 * 1024
 MAX_XML = 300 * 1024 * 1024
 
 def resolves_public(host: str) -> bool:
@@ -178,11 +181,57 @@ class ConnectClient:
             return u
         return f"{u}{'&' if '?' in u else '?'}session={self.token}"
 
-    def get(self, path: str, timeout: int = 180, **kw) -> requests.Response:
-        return self.session.get(self._full(path), timeout=timeout, **kw)
+    def get(self, path: str, timeout=180, tries: int = 6, **kw) -> requests.Response:
+        """GET that does not wait on a dead connection. From abroad about one TLS
+        handshake in four hangs for ever while a good one takes under a second, so
+        connecting gets CONNECT_S and is tried again; a slow answer is left alone."""
+        read = timeout[1] if isinstance(timeout, tuple) else timeout
+        for i in range(tries):
+            began = time.monotonic()
+            try:
+                return self.session.get(self._full(path), timeout=(CONNECT_S, read), **kw)
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+                if i + 1 >= tries or time.monotonic() - began >= read:
+                    raise
+                time.sleep(0.3)
 
     _RETRY = (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
               requests.exceptions.ChunkedEncodingError, urllib3.exceptions.ProtocolError)
+
+    def _download_parts(self, path: str, total: int, progress=None) -> bytes | None:
+        """The file in PARTS pieces at once: one connection from Iran is much slower
+        than the line. None when anything is off; the caller then takes it in one go."""
+        step = -(-total // PARTS)
+        got = [0] * PARTS
+
+        def part(i):
+            first, last = i * step, min(total, (i + 1) * step) - 1
+            out = bytearray()
+            with self.get(path, timeout=(20, 60), stream=True,
+                          headers={"Range": f"bytes={first}-{last}"}) as r:
+                if r.status_code != 206:
+                    raise RuntimeError("no ranges")
+                for chunk in r.iter_content(65536):
+                    out += chunk
+                    got[i] = len(out)
+                    if len(out) > last - first + 1:
+                        raise RuntimeError("wrong range")
+                    if progress:
+                        progress(min(sum(got), total), total)
+            if len(out) != last - first + 1:
+                raise RuntimeError("short range")
+            return bytes(out)
+
+        try:
+            with ThreadPoolExecutor(PARTS) as pool:
+                data = b"".join(pool.map(part, range(PARTS)))
+        except Exception:
+            return None
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                return data if zf.testzip() is None else None
+        except Exception:
+            return None
 
     def download_package_bytes(self, rec_id: str, progress=None, attempts: int = 3) -> bytes:
         """The offline recording ZIP: /<id>/output/<id>.zip?download=zip
@@ -199,6 +248,13 @@ class ConnectClient:
                 total = int(r.headers.get("content-length", 0))
                 if total > MAX_PACKAGE:
                     raise RuntimeError("package too large")
+                if (total >= PARALLEL_FROM and r.headers.get("accept-ranges") == "bytes"
+                        and "content-encoding" not in r.headers):
+                    r.close()
+                    data = self._download_parts(path, total, progress)
+                    if data:
+                        return data
+                    r = self.get(path, timeout=(20, 180), stream=True)
                 buf = io.BytesIO()
                 got = 0
                 for chunk in r.iter_content(65536):
@@ -236,16 +292,16 @@ class ConnectClient:
             return 3 if r.status_code == 200 and "html" not in kind and "xml" not in kind else 2
 
     def class_info(self, rec_id: str) -> dict:
-        """{"name": ..., "at": ...} from the title of the class page, as far as known.
+        """{"name": ..., "at": ..., "course": <code>} from the title of the class page, as far as known.
         IAU titles are "vdns<start time>c<course>rm<room>_<n>": a time, not a name."""
         r = self.get(f"/{rec_id}/?proto=true", timeout=20, stream=True)
         with r:
             page = next(r.iter_content(60000), b"").decode("utf-8", "replace")
         m = re.search(r"<title>\s*(.*?)\s*</title>", page, re.S | re.I)
         title = re.sub(r"\s+", " ", html.unescape(m.group(1))).strip() if m else ""
-        t = re.match(r"vdns(\d{10})c\d+", title)
+        t = re.match(r"vdns(\d{10})c(\d+)", title)
         if t:
-            return {"at": int(t.group(1))}
+            return {"at": int(t.group(1)), "course": t.group(2)}
         if not title or re.search(r"adobe connect|not found|not authorized|login|error|\b50\d\b", title, re.I):
             return {}
         return {"name": title[:60]}
