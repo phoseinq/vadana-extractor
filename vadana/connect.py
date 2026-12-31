@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import hashlib
+import html
 import io
 import ipaddress
 import re
+import socket
 import time
 import zipfile
 from dataclasses import dataclass
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urljoin, urlparse, parse_qs
 
 import requests
 import urllib3
@@ -26,6 +29,41 @@ def _public_host(host: str) -> bool:
     except ValueError:
         return bool(_DOMAIN_RE.fullmatch(host))
 
+_PORTS = {None, 80, 443, 8080, 8443}
+MAX_PACKAGE = 900 * 1024 * 1024
+MAX_UNPACKED = 6 * 1024 ** 3
+MAX_XML = 300 * 1024 * 1024
+
+def resolves_public(host: str) -> bool:
+    """False when a public-looking name points at an internal address (SSRF).
+    A name we cannot resolve here passes: Iran-only names go through the proxy."""
+    if not _public_host(host):
+        return False
+    try:
+        found = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return True
+    return all(ipaddress.ip_address(a[4][0].split("%")[0]).is_global for a in found)
+
+class _SafeSession(requests.Session):
+    """Follows redirects only to public addresses."""
+
+    def get_redirect_target(self, resp):
+        url = super().get_redirect_target(resp)
+        if url:
+            u = urlparse(urljoin(resp.url, url))
+            if u.scheme not in ("http", "https") or not resolves_public(u.hostname or ""):
+                raise RuntimeError("redirect to a non-public address blocked")
+        return url
+
+def check_package(zf: zipfile.ZipFile) -> zipfile.ZipFile:
+    """Refuse a package that would unpack to something absurd (zip bomb)."""
+    infos = zf.infolist()
+    if (sum(i.file_size for i in infos) > MAX_UNPACKED
+            or any(i.file_size > MAX_XML for i in infos if i.filename.lower().endswith(".xml"))):
+        raise RuntimeError("package too large")
+    return zf
+
 def is_valid_recording(rec: "Recording") -> bool:
     """The input filter for every entry point (bot, API, CLIs). Accepts any Adobe
     Connect host — it isn't tied to IAU/Vadana — but the host must be a *public*
@@ -34,10 +72,15 @@ def is_valid_recording(rec: "Recording") -> bool:
     u = urlparse(rec.host or "")
     if u.scheme not in ("http", "https"):
         return False
+    try:
+        port_ok = u.port in _PORTS
+    except ValueError:
+        return False
     return bool(
-        _public_host(u.hostname or "")
+        port_ok and not u.username
+        and _public_host(u.hostname or "")
         and re.fullmatch(r"[A-Za-z0-9_-]+", rec.rec_id or "")
-        and re.fullmatch(r"[A-Za-z0-9]*", rec.token or "")
+        and re.fullmatch(r"[A-Za-z0-9_-]*", rec.token or "")
     )
 
 @dataclass
@@ -51,13 +94,35 @@ class Recording:
     def base_url(self) -> str:
         return f"{self.host}/{self.rec_id}/"
 
+    @property
+    def key(self) -> str:
+        """Identity for caches and buttons. IAU ids are unique across its servers;
+        elsewhere two hosts can use the same id, so the host is part of the key."""
+        name = (urlparse(self.host).hostname or "").lower()
+        if name.endswith(".ec.iau.ir"):
+            return self.rec_id
+        return f"{self.rec_id[:24]}-{hashlib.sha1(f'{name}/{self.rec_id}'.encode()).hexdigest()[:10]}"
+
+def _path_id(path: str) -> str:
+    """The recording id of a Connect path: /<id>/, /<id>/output/..., /_a7/<id>/..."""
+    segs = [p for p in path.split("/") if p and not re.fullmatch(r"_a\d+", p)]
+    if len(segs) > 1 and segs[1] not in ("output", "default", "source"):
+        return ""
+    return segs[0] if segs else ""
+
 def parse_recording_url(url: str) -> Recording:
-    """Accepts a full recording URL (preferably still carrying ?session=...)."""
-    u = urlparse(url)
+    """Accepts a full recording URL (preferably still carrying ?session=...), also a
+    login or player page that carries the recording in next= / urlPath=."""
+    u = urlparse(url.rstrip(".,;،)]}>»\"'"))
     host = f"{u.scheme}://{u.netloc}" if u.scheme else "https://" + url.split("/")[0]
-    rec_id = u.path.strip("/").split("/")[-1]
-    token = parse_qs(u.query).get("session", [""])[0]
-    return Recording(host=host, rec_id=rec_id, token=token)
+    q = parse_qs(u.query)
+    token = q.get("session", [""])[0]
+    path = u.path
+    if path.startswith("/system/"):
+        inner = urlparse((q.get("next") or q.get("urlPath") or [""])[0])
+        path = inner.path
+        token = token or parse_qs(inner.query).get("session", [""])[0]
+    return Recording(host=host, rec_id=_path_id(path), token=token)
 
 _EVENT_SCO_RE = re.compile(r"eventSco\s*=\s*['\"](\d+)['\"]")
 
@@ -99,7 +164,7 @@ class ConnectClient:
         Used when the bot runs abroad and must route Vadana traffic via Iran."""
         self.host = host.rstrip("/")
         self.token = token
-        s = requests.Session()
+        s = _SafeSession()
         s.verify = False
         s.cookies.set("BREEZESESSION", token)
         s.headers.update({"User-Agent": "Mozilla/5.0"})
@@ -128,10 +193,12 @@ class ConnectClient:
         path = f"/{rec_id}/output/{rec_id}.zip?download=zip"
         for i in range(attempts):
             try:
-                r = self.get(path, timeout=600, stream=True)
+                r = self.get(path, timeout=(20, 180), stream=True)
                 if r.status_code != 200:
                     raise RuntimeError(f"could not download package (HTTP {r.status_code}). Session expired?")
                 total = int(r.headers.get("content-length", 0))
+                if total > MAX_PACKAGE:
+                    raise RuntimeError("package too large")
                 buf = io.BytesIO()
                 got = 0
                 for chunk in r.iter_content(65536):
@@ -139,6 +206,8 @@ class ConnectClient:
                         continue
                     buf.write(chunk)
                     got += len(chunk)
+                    if got > MAX_PACKAGE:
+                        raise RuntimeError("package too large")
                     if progress:
                         progress(got, total)
                 data = buf.getvalue()
@@ -149,6 +218,54 @@ class ConnectClient:
                 if i + 1 >= attempts:
                     raise
                 time.sleep(2 * (i + 1))
+
+    def answers(self, rec_id: str) -> int:
+        """How well the server answers on this client's route: 3 the package itself,
+        2 a normal page, 1 a refusal (403, 5xx), 0 nothing at all."""
+        try:
+            r = self.get(f"/{rec_id}/output/{rec_id}.zip?download=zip", timeout=(6, 10), stream=True)
+        except Exception:
+            try:
+                r = self.get("/", timeout=(5, 6), stream=True)
+            except Exception:
+                return 0
+        with r:
+            if r.status_code == 403 or r.status_code >= 500:
+                return 1
+            kind = r.headers.get("content-type", "").lower()
+            return 3 if r.status_code == 200 and "html" not in kind and "xml" not in kind else 2
+
+    def class_info(self, rec_id: str) -> dict:
+        """{"name": ..., "at": ...} from the title of the class page, as far as known.
+        IAU titles are "vdns<start time>c<course>rm<room>_<n>": a time, not a name."""
+        r = self.get(f"/{rec_id}/?proto=true", timeout=20, stream=True)
+        with r:
+            page = next(r.iter_content(60000), b"").decode("utf-8", "replace")
+        m = re.search(r"<title>\s*(.*?)\s*</title>", page, re.S | re.I)
+        title = re.sub(r"\s+", " ", html.unescape(m.group(1))).strip() if m else ""
+        t = re.match(r"vdns(\d{10})c\d+", title)
+        if t:
+            return {"at": int(t.group(1))}
+        if not title or re.search(r"adobe connect|not found|not authorized|login|error|\b50\d\b", title, re.I):
+            return {}
+        return {"name": title[:60]}
+
+    def why_refused(self, rec_id: str) -> str:
+        """After a refused download: "login", "gone", "nodownload" (the class opens
+        but its download is closed) or "notconnect"."""
+        r = self.get(f"/{rec_id}/", timeout=30, stream=True)
+        body = next(r.iter_content(60000), b"")
+        r.close()
+        text = body.decode("utf-8", "replace")
+        m = re.search(r"<title>\s*(.*?)\s*</title>", text, re.S | re.I)
+        title = (m.group(1) if m else "").lower()
+        if not re.search(r"breeze|adobe connect|/common/scripts/", text, re.I):
+            return "notconnect"
+        if "not found" in title:
+            return "gone"
+        if "login" in title or "not authorized" in title or "loginPage" in text:
+            return "login"
+        return "nodownload"
 
     def open_package(self, rec_id: str, progress=None) -> zipfile.ZipFile:
         return zipfile.ZipFile(io.BytesIO(self.download_package_bytes(rec_id, progress)))

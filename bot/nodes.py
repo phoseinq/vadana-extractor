@@ -58,6 +58,14 @@ class NodeRegistry:
         self._claimed[job_id] = (job, time.monotonic())
         return job
 
+    def knows(self, job_id: str) -> bool:
+        return job_id in self._claimed or job_id in self._pending
+
+    def drop(self, job_id: str) -> None:
+        """Forget a job the bot no longer waits for (done, cancelled or timed out)."""
+        for d in (self._pending, self._claimed, self._progress, self._failed):
+            d.pop(job_id, None)
+
     def package_path(self, job_id: str) -> str | None:
         if job_id in self._claimed:
             return self._claimed[job_id][0]["package_path"]

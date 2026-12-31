@@ -38,6 +38,15 @@ class FakeResp:
         self.status_code = status
         self.headers = {"content-type": ct}
 
+    def iter_content(self, size):
+        yield self.content
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
 
 class FakeClient:
     """Stands in for ConnectClient: records requested URLs, returns a fixed resp."""

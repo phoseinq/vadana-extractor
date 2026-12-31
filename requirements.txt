@@ -4,3 +4,4 @@ Pillow>=10.0
 img2pdf>=0.5
 PyMuPDF>=1.23
 numpy>=1.26
+python-pptx>=1.0

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import asyncio
 import html
+import io
 import json
 import logging
 import os
@@ -12,29 +13,41 @@ import time
 import traceback
 import uuid
 import zipfile
+from urllib.parse import urlparse
 from collections import defaultdict, deque
-from datetime import date
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import requests
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
+from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.filters import CommandStart
 from aiogram.types import (
-    Message, CallbackQuery, FSInputFile,
+    CopyTextButton, Message, CallbackQuery, FSInputFile,
     InlineKeyboardMarkup, InlineKeyboardButton,
 )
 
-from bot import config, node_ca, db, panel
+from bot import config, node_ca, db, panel, broadcast
+from bot.lang import CURRENT_USER
+from bot.skin import Skin, fa
 from bot.nodes import NodeRegistry, should_offload, resolve_enabled
 from bot.node_api import start_node_api
 from bot.offload_bundle import build_job_bundle
+from bot.reports import (PendingReports, RecentJobs, PackageKeeper,
+                         accepts_as_report_text, format_report)
 from vadana.connect import (parse_recording_url, ConnectClient, Recording,
-                            is_valid_recording, resolve_room_recording)
-from vadana.slides import download_slides, category_of
+                            is_valid_recording, resolve_room_recording,
+                            resolves_public, check_package)
+from vadana.slides import download_slides, category_of, find_shared_files
 from vadana import audio as audio_mod
+from vadana import geo
+from vadana import diagnose as diag_mod
+from vadana import presentation as pres_mod
 from vadana import video as video_mod
 from vadana import whiteboard as wb_mod
 
@@ -81,69 +94,113 @@ def _store_put(kind, rec_id, val):
     STORE.setdefault(kind, {})[rec_id] = val
     _store_save()
 
-LINK_RE = re.compile(r"https?://[\w.-]+\.[\w-]{2,}/\S*")
+LINK_RE = re.compile(r"https?://[\w.-]+\.[\w-]+(?::\d+)?/\S*")
+BBB_RE = re.compile(r"/[0-9a-f]{40}-\d{13}|/playback/presentation/")
 
 WELCOME = (
-    "سلام 👋 به رباتِ آرشیوِ کلاس‌های وادانا خوش آمدید.\n\n"
-    "🔹 *روشِ دریافتِ لینک:*\n"
-    "وارد آرشیوِ وادانا شوید، روی کلاسِ موردنظر بزنید، سپس لینکِ بالای مرورگر را به‌طور کامل "
-    "کپی کرده و همین‌جا ارسال کنید.\n\n"
-    "🔹 *یکی از گزینه‌ها را انتخاب کنید، سپس لینک را ارسال کنید:*\n"
-    "📄 فایل‌ها — اسلایدهای PDF\n"
-    "📝 وایت‌برد — نوشته‌های استاد به‌صورت PDF\n"
-    "🎬 ویدیوی آرشیو — وایت‌برد/اسلاید همراه با صدا"
+    "👋 سلام، خوش آمدید\n\n"
+    "لینک ضبط کلاس را بفرستید تا پاورپوینت، وایت‌برد، ویدیو و جزوه آن را تحویل بگیرید.\n\n"
+    "🔗 لینک را از کجا بیاورم؟\n"
+    "۱. وارد سامانه دانشگاه شوید.\n"
+    "۲. ضبط کلاس را باز کنید.\n"
+    "۳. آدرس بالای مرورگر را کامل کپی کنید و اینجا بفرستید."
 )
 MENU = InlineKeyboardMarkup(inline_keyboard=[
-    [InlineKeyboardButton(text="📄 دانلود اسلایدهای PDF", callback_data="mode:files", style="success")],
-    [InlineKeyboardButton(text="📝 دانلود وایت‌برد (PDF)", callback_data="mode:wb", style="success")],
-    [InlineKeyboardButton(text="🎬 ساخت ویدیوی آرشیو", callback_data="mode:video", style="primary")],
     [InlineKeyboardButton(text="👤 پروفایل", callback_data="menu:profile"),
-     InlineKeyboardButton(text="💬 پشتیبانی", callback_data="menu:support")],
+     InlineKeyboardButton(text="💬 پشتیبانی", callback_data="menu:support", style="success")],
+    [InlineKeyboardButton(text="🌐 English", callback_data="menu:lang")],
 ])
 CANCEL_KB = InlineKeyboardMarkup(inline_keyboard=[
-    [InlineKeyboardButton(text="لغو", callback_data="job_cancel", style="danger")]])
+    [InlineKeyboardButton(text="❌ لغو", callback_data="job_cancel", style="danger")]])
 BACK_KB = InlineKeyboardMarkup(inline_keyboard=[
-    [InlineKeyboardButton(text="⬅️ بازگشت به منو", callback_data="menu:main")]])
+    [InlineKeyboardButton(text="⬅️ بازگشت", callback_data="menu:main")]])
 RETRY_KB = InlineKeyboardMarkup(inline_keyboard=[
-    [InlineKeyboardButton(text="🔄 تلاش مجدد", callback_data="job_retry", style="primary")],
-    [InlineKeyboardButton(text="⬅️ بازگشت به منو", callback_data="menu:main")]])
+    [InlineKeyboardButton(text="🔄 تلاش مجدد", callback_data="job_retry", style="success")],
+    [InlineKeyboardButton(text="⬅️ بازگشت", callback_data="menu:main")]])
+
+LAST_JOB: dict[int, dict] = {}
+
+SYMPTOMS = [
+    ("blank", "صفحه سفید است / اسلاید دیده نمی‌شود"),
+    ("audio", "صدا ندارد یا قطع‌ووصل می‌شود"),
+    ("short", "ویدیو از کلاس کوتاه‌تر است"),
+    ("board", "نوشته‌های تخته ناقص است"),
+    ("sync",  "صدا و تصویر هماهنگ نیست"),
+    ("open",  "فایل اصلاً باز نمی‌شود"),
+    ("other", "مورد دیگر"),
+]
+
+NEED_TEXT = ("مشکل را در یک پیام کوتاه بنویسید تا بررسی کنیم.")
+
+SUPPORT_SYMPTOMS = [
+    ("pay",   "مشکل در پرداخت یا اشتراک"),
+    ("acc",   "مشکل در حساب یا ورود"),
+    ("link",  "لینک کلاس پذیرفته نمی‌شود"),
+    ("slow",  "ربات کند است یا خطا می‌دهد"),
+    ("other", "مورد دیگر"),
+]
+OTHER = "مورد دیگر"
+
+def _symptoms_for(rec_id):
+    return SUPPORT_SYMPTOMS if rec_id == "support" else SYMPTOMS
+
+def _symptom_kb(rec_id):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=lbl, callback_data=f"rsym:{code}:{rec_id}")]
+        for code, lbl in _symptoms_for(rec_id)])
 
 def _report_kb(rec_id):
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🛑 گزارشِ مشکل", callback_data=f"report:{rec_id}", style="danger")]])
+        [InlineKeyboardButton(text="❗ گزارش مشکل", callback_data=f"report:{rec_id}", style="danger")]])
 
 SUPPORT_KB = InlineKeyboardMarkup(inline_keyboard=[
-    [InlineKeyboardButton(text="🛑 گزارشِ مشکل", callback_data="report:support", style="danger")],
-    [InlineKeyboardButton(text="⬅️ بازگشت به منو", callback_data="menu:main")],
+    [InlineKeyboardButton(text="❗ گزارش مشکل", callback_data="report:support", style="danger")],
+    [InlineKeyboardButton(text="🔗 معرفی و سورس‌کد", url="https://pvboy.dev/blog/vadana-extractor")],
+    [InlineKeyboardButton(text="⬅️ بازگشت", callback_data="menu:main")],
 ])
 
 FT_LABEL = {"doc": "سند", "audio": "صدا", "video": "ویدیو", "image": "تصویر", "all": "فایل"}
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".m4v"}
 
-FRESH = ("در صورتِ تکرارِ مشکل، احتمالاً لینک منقضی شده است. لطفاً دوباره وارد آرشیو شوید، "
-         "روی همان کلاس بزنید و لینکِ تازهٔ بالای مرورگر را کپی و ارسال کنید.")
+class LinkProblem(Exception):
+    """A link that cannot work, with the reason in the user's words."""
+
+REFUSED = {
+    "down": "⚠️ سرور دانشگاه جواب نمی‌دهد\n\nکمی بعد همین لینک را دوباره بفرستید.",
+    "gone": "❌ این ضبط پیدا نشد\n\nیا از سرور دانشگاه پاک شده یا لینک ناقص کپی شده است.",
+    "nodownload": ("🔒 دانشگاه دانلود این کلاس را بسته است\n\n"
+                   "اگر موقع کپی لینک وارد سامانه نبودید، وارد شوید و لینک تازه را بفرستید."),
+    "notconnect": "❌ این لینک ضبط Adobe Connect نیست\n\nلینک صفحه پخش کلاس را بفرستید.",
+}
 
 def _friendly_error(exc: Exception) -> str:
     """Map a job exception to a clear Persian message (session / timeout / disk / corrupt)."""
+    if isinstance(exc, LinkProblem):
+        return str(exc)
     s = str(exc).lower()
+    if "too large" in s:
+        return "❌ حجم این کلاس زیاد است و ربات نمی‌تواند آن را آماده کند."
     if "not a package" in s or "login" in s or "session" in s or "expired" in s or "401" in s or "403" in s:
-        return ("❌ این کلاس برای دانلود به ورود نیاز دارد (یا سشنِ لینک منقضی شده).\n"
-                "لطفاً داخلِ آرشیو وارد شوید، روی همان کلاس بزنید و لینکِ کاملِ بالای مرورگر "
-                "(همراه با ‎session=‎) را کپی و ارسال کنید.")
+        return ("🔑 لینک تازه لازم است\n\n"
+                "این لینک منقضی شده یا بدون ورود کپی شده است. وارد سامانه دانشگاه شوید، همان کلاس را "
+                "باز کنید و آدرس کامل بالای مرورگر را بفرستید.")
     if isinstance(exc, zipfile.BadZipFile):
-        return "❌ فایلِ ضبط ناقص دریافت شد. لطفاً چند لحظه بعد دوباره تلاش کنید."
+        return "❌ فایل کلاس ناقص رسید\n\nچند لحظه بعد دوباره تلاش کنید."
     if isinstance(exc, OSError) and getattr(exc, "errno", None) == 28:
-        return "❌ فضای دیسکِ سرور موقتاً پر است؛ لطفاً کمی بعد دوباره تلاش کنید."
+        return "❌ ربات الان جا ندارد\n\nکمی بعد دوباره تلاش کنید."
     if "timed out" in s or "timeout" in s or "connection" in s or "proxy" in s:
-        return ("❌ ارتباط با وادانا چند بار قطع شد (اختلالِ شبکه).\n"
-                "چند لحظه صبر کن، بعد دکمهٔ «🔄 تلاش مجدد» را بزن تا کار از همین‌جا ادامه پیدا کند.")
-    return f"❌ متأسفانه مشکلی پیش آمد. لطفاً همان لینک را دوباره ارسال کنید.\n{FRESH}"
+        return ("⚠️ ارتباط با سرور دانشگاه قطع شد\n\n"
+                "چند لحظه صبر کنید و «تلاش مجدد» را بزنید.")
+    return ("❌ مشکلی پیش آمد\n\nهمین لینک را دوباره بفرستید. اگر باز هم نشد، کلاس را در سامانه "
+            "دانشگاه دوباره باز کنید و لینک تازه‌اش را بفرستید.")
 
 def _is_transient(exc: Exception) -> bool:
     """True for faults a plain retry can fix (network blip / incomplete download),
     False for ones it can't (needs login, expired session, disk full)."""
     if isinstance(exc, zipfile.BadZipFile):
         return True
+    if isinstance(exc, LinkProblem):
+        return False
     s = str(exc).lower()
     if any(k in s for k in ("not a package", "login", "session", "expired", "401", "403")):
         return False
@@ -151,23 +208,23 @@ def _is_transient(exc: Exception) -> bool:
                                 "aborted", "disconnect", "reset"))
 
 STAGE = {
-    "parse": "🔍 در حال بررسیِ نوعِ ضبط…",
-    "audio": "🎧 در حال جداسازیِ صدا…",
-    "render": "🎨 در حال رندرِ وایت‌برد…",
-    "encode": "🎬 در حال آماده‌سازیِ ویدیو…",
+    "parse": "🔎 در حال بررسی نوع ضبط…",
+    "audio": "🎧 در حال جداسازی صدا…",
+    "render": "📝 در حال ساخت وایت‌برد…",
+    "encode": "🎬 در حال آماده‌سازی ویدیو…",
     "done": "✅ آماده",
 }
-STAGE_MEDIA = dict(STAGE, render="🖼 در حال آماده‌سازیِ اسلایدها…")
-L_FETCH = "📥 در حال دریافتِ ضبط از وادانا… (از مسیرِ ایران 🇮🇷)"
-L_WB_RENDER = "📝 در حال آماده‌سازیِ صفحاتِ وایت‌برد…"
-L_PREP = "📄 در حال آماده‌سازیِ فایل‌ها…"
-
-SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+STAGE_MEDIA = dict(STAGE, render="📊 در حال آماده‌سازی اسلایدها…")
+L_FETCH = "📥 در حال دریافت کلاس…"
+L_WB_RENDER = "📝 در حال آماده‌سازی صفحات وایت‌برد…"
+L_PREP = "📄 در حال آماده‌سازی فایل‌ها…"
 
 USER_MODE: dict[int, str] = {}
 USER_FILETYPE: dict[int, str] = {}
 ACTIVE_USERS: set[int] = set()
-PENDING_REPORT: dict[int, str] = {}
+REPORTS = PendingReports()
+RECENT_JOBS = RecentJobs()
+PKGS = PackageKeeper(os.path.join(config.CACHE_DIR, "pkgs"))
 ACTIVE_TASKS: dict[int, asyncio.Task] = {}
 ACTIVE_STOP: dict[int, asyncio.Event] = {}
 ACTIVE_STATUS: dict[int, Message] = {}
@@ -179,7 +236,12 @@ NODE_EVENTS: dict[str, asyncio.Event] = {}
 
 _session = AiohttpSession(api=TelegramAPIServer.from_base(config.LOCAL_API_URL)) \
     if config.LOCAL_API_URL else None
-bot = Bot(config.BOT_TOKEN, session=_session)
+bot = Bot(config.BOT_TOKEN, session=_session,
+          default=DefaultBotProperties(allow_sending_without_reply=True))
+def _is_english(uid) -> bool:
+    return STORE.get("lang", {}).get(str(uid)) == "en"
+
+bot.session.middleware(Skin(_is_english))
 dp = Dispatcher()
 
 _touched: dict[int, float] = {}
@@ -199,6 +261,7 @@ class ThrottleMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data):
         user = getattr(event, "from_user", None)
         if user:
+            CURRENT_USER.set(user.id)
             t = time.monotonic()
             if t - _touched.get(user.id, 0) >= 60:
                 _touched[user.id] = t
@@ -213,9 +276,9 @@ class ThrottleMiddleware(BaseMiddleware):
             if blocked:
                 try:
                     if isinstance(event, CallbackQuery):
-                        await event.answer("⛔ دسترسیِ شما مسدود شده است.", show_alert=True)
+                        await event.answer("🚫 دسترسی شما مسدود شده است.", show_alert=True)
                     elif isinstance(event, Message):
-                        await event.reply("⛔ دسترسیِ شما به این ربات مسدود شده است.")
+                        await event.reply("🚫 دسترسی شما به این ربات مسدود شده است.")
                 except Exception:
                     pass
                 return
@@ -238,7 +301,7 @@ class ThrottleMiddleware(BaseMiddleware):
             if isinstance(event, CallbackQuery):
                 await event.answer("⏳ کمی آرام‌تر؛ چند لحظه صبر کنید.")
             elif isinstance(event, Message):
-                await event.reply("⏳ پیام‌های زیادی پشتِ‌هم فرستادید؛ چند لحظه صبر کنید.")
+                await event.reply("⏳ پیام‌های زیادی پشت‌هم فرستادید؛ چند لحظه صبر کنید.")
         except Exception:
             pass
 
@@ -248,11 +311,11 @@ dp.callback_query.outer_middleware(_throttle)
 
 def _fmt(s) -> str:
     s = max(0, int(s))
-    return f"{s // 60}:{s % 60:02d}"
+    return fa(f"{s // 60}:{s % 60:02d}")
 
 def _bar(pct: float) -> str:
     pct = max(0, min(100, int(round(pct))))
-    return "█" * round(pct / 10) + "░" * (10 - round(pct / 10)) + f"  {pct}%"
+    return "▰" * round(pct / 10) + "▱" * (10 - round(pct / 10)) + f"  {fa(pct)}٪"
 
 def _stat(uid, key):
     d = STORE["stats"].setdefault(str(uid), {"files": 0, "wb": 0, "videos": 0})
@@ -289,13 +352,204 @@ def _today_fa() -> str:
 def _hms_fa(sec) -> str:
     sec = int(sec or 0)
     h, mnt = sec // 3600, (sec % 3600) // 60
-    return f"{h} ساعت و {mnt} دقیقه" if h else f"{mnt} دقیقه"
+    return fa(f"{h} ساعت و {mnt} دقیقه" if h else f"{mnt} دقیقه")
 
 def _meta_put(rec_id, **kw):
     m = STORE.setdefault("meta", {}).get(rec_id, {})
     m.update(kw)
     STORE["meta"][rec_id] = m
     _store_save()
+
+def _keep_and_diagnose(rec_id, data):
+    """Keep the package for later reproduction and analyse it (worker thread)."""
+    try:
+        PKGS.save(rec_id, data)
+        return diag_mod.summarize(zipfile.ZipFile(io.BytesIO(data)))
+    except Exception:
+        log.warning("package keep/diagnose failed [rec=%s]\n%s", rec_id, traceback.format_exc())
+        return None
+
+async def _fetch_package(client, rec, progress) -> bytes:
+    """Download the recording package; its analysis goes into meta so a later
+    problem report explains itself without asking the user."""
+    data = await asyncio.to_thread(client.download_package_bytes, rec.rec_id, progress)
+    check_package(zipfile.ZipFile(io.BytesIO(data)))
+    summary = await asyncio.to_thread(_keep_and_diagnose, rec.key, data)
+    if summary:
+        _meta_put(rec.key, diag=summary)
+    return data
+
+async def _open_package(client, rec, progress) -> zipfile.ZipFile:
+    return zipfile.ZipFile(io.BytesIO(await _fetch_package(client, rec, progress)))
+
+async def _open_package_cached(client, rec, progress) -> zipfile.ZipFile:
+    """Reuse the package already on disk (from the analyze step or an earlier
+    request) instead of downloading it again; packages are immutable per id."""
+    kept = PKGS.kept(rec.key)
+    if kept:
+        try:
+            zf = await asyncio.to_thread(zipfile.ZipFile, kept)
+            if progress:
+                progress(1, 1)
+            return zf
+        except Exception:
+            log.warning("cached package unreadable, refetching [rec=%s]", rec.key)
+    return await _open_package(client, rec, progress)
+
+def _capabilities(zf: zipfile.ZipFile) -> dict:
+    d = diag_mod.diagnose(zf)
+    pres = pres_mod.presentations_in_package(zf)
+    try:
+        shared = find_shared_files(zf.read("mainstream.xml").decode("utf-8", "replace"))
+    except Exception:
+        shared = []
+    has_visual = d["code"] in ("wb_ok", "screenshare", "pdf_only") or bool(pres)
+    has_audio = bool(d.get("av_sec")) or bool(d.get("flv"))
+    return {
+        "ppt": [p.name for p in pres],
+        "wb": d["code"] == "wb_ok",
+        "files": bool(shared),
+        "video": bool(has_audio and (has_visual or not d["has_indexstream"])),
+        "audio": has_audio,
+        "title": (pres[0].name if pres else None),
+        "class_sec": d.get("class_sec"),
+    }
+
+_ROUTES: dict[str, tuple] = {}
+
+def _proxy_for(host: str):
+    """The route picked for this host by _pick_route; Iran by default."""
+    return _ROUTES.get(host, (config.IRAN_PROXY,))[0]
+
+def _pick_route(rec) -> bool:
+    """Try the class on both routes at once, through Iran and direct, and keep the
+    one that answers better; on a tie the one nearer to the server wins. IAU is
+    always through Iran, so it skips the test (worker thread).
+    False when the server answers on neither."""
+    host = rec.host
+    name = (urlparse(host).hostname or "").lower()
+    if name.endswith(".ec.iau.ir") or not config.IRAN_PROXY or _ROUTES.get(host, (0, 0))[1] > time.time():
+        return True
+    near = geo.in_iran(name)
+    ways = [config.IRAN_PROXY, None] if near else [None, config.IRAN_PROXY]
+    with ThreadPoolExecutor(2) as pool:
+        marks = list(pool.map(lambda w: ConnectClient(host, rec.token, proxy=w).answers(rec.rec_id), ways))
+    log.info("route %s: in_iran=%s near=%s far=%s", name, near, *marks)
+    if not any(marks):
+        return False
+    best = 0 if marks[0] >= marks[1] else 1
+    if len(_ROUTES) > 500:
+        _ROUTES.clear()
+    _ROUTES[host] = (ways[best], time.time() + 900, marks[1 - best] > 1)
+    return True
+
+def _switch_route(host: str) -> bool:
+    """The picked route broke mid-download: take the other one if it answered too."""
+    way, until, other = _ROUTES.get(host, (None, 0, False))
+    if other:
+        _ROUTES[host] = (None if way else config.IRAN_PROXY, until, False)
+        log.info("route %s switched", host)
+    return other
+
+async def _open_link(rec, uid, prog):
+    """Open the package of a link; returns (rec, client, zip). A meeting-room link
+    is swapped for the room's newest recording. Raises LinkProblem with the reason."""
+    if not await asyncio.to_thread(resolves_public, urlparse(rec.host).hostname or ""):
+        raise LinkProblem(REFUSED["notconnect"])
+    if not PKGS.kept(rec.key) and not await asyncio.to_thread(_pick_route, rec):
+        raise LinkProblem(REFUSED["down"])
+
+    async def room():
+        rid = await asyncio.to_thread(resolve_room_recording, rec, _proxy_for(rec.host))
+        return Recording(host=rec.host, rec_id=rid, token=rec.token) if rid and rid != rec.rec_id else None
+
+    async def fetch(x):
+        client = ConnectClient(x.host, x.token, proxy=_proxy_for(x.host))
+        zf = await _open_package_cached(client, x, lambda g, t: (
+            _track_dl(uid, t), prog.set(L_FETCH, (g / t * 90) if t else 45)))
+        return x, client, zf
+
+    tried_room = bool(re.search(r"[A-Z]", rec.rec_id))
+    if tried_room:
+        rec = await room() or rec
+    try:
+        try:
+            return await fetch(rec)
+        except (requests.exceptions.RequestException, OSError):
+            if not _switch_route(rec.host):
+                raise
+            return await fetch(rec)
+    except RuntimeError as e:
+        if "too large" in str(e):
+            raise
+        other = None if tried_room else await room()
+        if other:
+            return await fetch(other)
+        try:
+            why = await asyncio.to_thread(
+                ConnectClient(rec.host, rec.token, proxy=_proxy_for(rec.host)).why_refused, rec.rec_id)
+        except Exception:
+            raise e
+        if why in REFUSED:
+            raise LinkProblem(REFUSED[why]) from e
+        raise e
+
+def _ppt_access(client, zf) -> str:
+    """Best answer over the class's presentations: "ok", "login" or "gone"."""
+    found = {pres_mod.access(client, p.cid) for p in pres_mod.presentations_in_package(zf)}
+    return next((s for s in ("ok", "login") if s in found), "gone")
+
+def _video_allowed(uid) -> bool:
+    return bool(config.ALLOW_VIDEO or uid in config.ADMINS)
+
+def _caps_keyboard(rec_id: str, caps: dict, uid: int) -> InlineKeyboardMarkup:
+    have = [("ppt", "📊 پاورپوینت", caps["ppt"]), ("wb", "📝 وایت‌برد", caps["wb"]),
+            ("video", "🎬 ویدیو", caps["video"] and _video_allowed(uid)),
+            ("files", "📄 جزوه و فایل‌ها", caps["files"])]
+    btns = [InlineKeyboardButton(text=t, callback_data=f"act:{k}:{rec_id}",
+                                 style="success" if k in ("ppt", "wb") else "primary")
+            for k, t, ok in have if ok]
+    return InlineKeyboardMarkup(inline_keyboard=[btns[i:i + 2] for i in range(0, len(btns), 2)])
+
+def _caps_text(caps: dict, key: str) -> str:
+    dur = f"🕓 {_hms_fa(caps['class_sec'])}\n" if caps.get("class_sec") else ""
+    when = _when(key)
+    return (f"🎓 {STORE['meta'].get(key, {}).get('name') or _clean_title(caps.get('title')) or 'کلاس'}\n"
+            + (when + "\n" if when else "") + dur + "\nکدام را می‌خواهید؟")
+
+def _clean_title(name) -> str:
+    """A shown file's name as a class name; "" when nothing readable is left."""
+    t = re.sub(r"\.pptx?$", "", (name or "").strip(), flags=re.I)
+    t = re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|.]+', " ", t)).strip()
+    return t[:60] if len(re.sub(r"[\W_]", "", t)) >= 2 else ""
+
+def _class_time(key):
+    at = STORE["meta"].get(key, {}).get("at")
+    return datetime.fromtimestamp(at, timezone(timedelta(hours=3, minutes=30))) if at else None
+
+def _when(key) -> str:
+    """The line saying when the class was held, when the server told us."""
+    t = _class_time(key)
+    if not t:
+        return ""
+    y, mo, d = _jalali(t.year, t.month, t.day)
+    return fa(f"📅 {y}/{mo:02d}/{d:02d} · ساعت {t:%H:%M}")
+
+def _file_name(key, kind, ext) -> str:
+    """What a file we made is called on the user's phone: "Compiler - Whiteboard 1405-10-03.pdf"."""
+    t = _class_time(key)
+    day = "{}-{:02d}-{:02d}".format(*_jalali(t.year, t.month, t.day)) if t else ""
+    name = _clean_title(STORE["meta"].get(key, {}).get("name"))
+    label = f"{kind} {day}".strip() if (name or day) else f"{kind} {key}"
+    return (f"{name} - {label}" if name else label) + ext
+
+RECALL: dict[str, tuple] = {}
+
+def _recall_put(rec):
+    RECALL[rec.key] = (rec, time.time())
+    if len(RECALL) > 600:
+        for k in sorted(RECALL, key=lambda k: RECALL[k][1])[:100]:
+            RECALL.pop(k, None)
 
 def _retry_put(uid, chat_id, rec, mode, ftype):
     """Remember a failed job so the 🔄 button can re-run it — persisted, so it
@@ -309,20 +563,22 @@ def _retry_pop(uid):
     if STORE.get("retry", {}).pop(str(uid), None) is not None:
         _store_save()
 
-def _caption(title, rec_id, *, with_size=True, with_dur=False) -> str:
+def _caption(title, rec_id, *, with_dur=False) -> str:
     meta = STORE.get("meta", {}).get(rec_id, {})
-    lines = [title, f"🆔 {rec_id}", f"📅 تاریخِ ساخت: {meta.get('date') or _today_fa()}"]
-    if with_size and meta.get("size"):
-        lines.append(f"📦 حجم: {meta['size'] / 1024 / 1024:.1f} مگابایت")
+    lines = [title]
+    if meta.get("name"):
+        lines.append(f"🎓 {meta['name']}")
+    if _when(rec_id):
+        lines.append(_when(rec_id))
     if with_dur and meta.get("dur"):
-        lines.append(f"⏱ مدتِ کلاس: {_hms_fa(meta['dur'])}")
+        lines.append(f"🕓 {_hms_fa(meta['dur'])}")
     if with_dur and meta.get("chapters"):
         lines += _chapter_lines(meta["chapters"], 1000 - len("\n".join(lines)))
     return "\n".join(lines)
 
 def _chapter_lines(chapters, room) -> list[str]:
     """Caption lines like "12:30 name"; Telegram makes the time a link into the video."""
-    out = ["", "📑 بخش‌های کلاس (روی زمان بزنید):"]
+    out = ["", "بخش‌های کلاس (روی زمان بزنید):"]
     used = sum(len(x) + 1 for x in out)
     for t, name in chapters:
         line = f"{wb_mod.clock(t)} {name}"
@@ -352,6 +608,28 @@ def _video_thumb(mp4_path, out_jpg):
     except Exception:
         return None
 
+def _cover(path, out_jpg):
+    """First page of a PDF, or the picture itself, as a Telegram thumbnail; else None."""
+    try:
+        from PIL import Image
+        ext = os.path.splitext(path)[1].lower()
+        if ext == ".pdf":
+            import pymupdf
+            with pymupdf.open(path) as doc:
+                page = doc[0]
+                zoom = 320 / max(page.rect.width, page.rect.height)
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+            im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        elif ext in (".jpg", ".jpeg", ".png", ".webp"):
+            im = Image.open(path).convert("RGB")
+        else:
+            return None
+        im.thumbnail((320, 320))
+        im.save(out_jpg, "JPEG", quality=85)
+        return out_jpg
+    except Exception:
+        return None
+
 VIDEO_ETA_SEC = 900
 
 class _Prog:
@@ -371,8 +649,8 @@ async def _poll(status: Message, prog: _Prog, stop: asyncio.Event):
         el = time.time() - start
         dt, last_el = el - last_el, el
         if prog.queued:
-            txt = (f"🕐 در صفِ پردازش\n{prog.label}\n"
-                   f"⏱ {_fmt(el)} در صف {SPIN[i % len(SPIN)]}")
+            txt = (f"🕓 در نوبت\n\n{prog.label}\n"
+                   f"{_fmt(el)} گذشته")
             if txt != last:
                 try:
                     await status.edit_text(txt, reply_markup=CANCEL_KB)
@@ -392,11 +670,11 @@ async def _poll(status: Message, prog: _Prog, stop: asyncio.Event):
             if prog.min_total:
                 rem = max(rem, prog.min_total - el)
             shown = rem if shown is None else max(0.0, min(shown - dt, rem))
-            tail = f"تقریباً {_fmt(shown)} باقی‌مانده" if shown >= 1 else "در حال اتمام…"
+            tail = f"حدود {_fmt(shown)} مانده" if shown >= 1 else "در حال اتمام…"
         else:
             tail = "در حال آماده‌سازی…"
-        txt = (f"{prog.label}\n{_bar(pct)}\n"
-               f"⏱ {_fmt(el)} سپری‌شده · {tail} {SPIN[i % len(SPIN)]}")
+        txt = (f"{prog.label}\n\n{_bar(pct)}\n"
+               f"{_fmt(el)} گذشته · {tail}")
         if txt != last:
             try:
                 await status.edit_text(txt, reply_markup=CANCEL_KB)
@@ -428,7 +706,7 @@ def _full_link(rec) -> str:
     base = f"{rec.host}/{rec.rec_id}/"
     return f"{base}?session={rec.token}" if rec.token else base
 
-async def _archive(path, thumb=None, uid=None, link=None):
+async def _archive(path, thumb=None, uid=None, link=None, name=None):
     """Upload a local file to the storage channel once; return (file_id, is_video).
     The thumbnail (first page/frame) is baked in here, so it rides along with the
     file_id on every later re-send — no need to re-attach it.
@@ -436,7 +714,7 @@ async def _archive(path, thumb=None, uid=None, link=None):
     When uid/link are given, the channel copy is captioned with who requested it
     (username + numeric id) and the recording link — for the admin's reference.
     Sent as plain text (no parse_mode), so user-controlled values can't inject."""
-    name = os.path.basename(path)
+    name = name or os.path.basename(path)
     caption = html.escape(name)
     if uid is not None:
         try:
@@ -451,67 +729,120 @@ async def _archive(path, thumb=None, uid=None, link=None):
         if link:
             caption += f"\n🔗 {html.escape(link)}"
     th = FSInputFile(thumb) if thumb and os.path.exists(thumb) else None
-    # big class videos (100MB+) need far longer than aiogram's default request
-    # timeout to reach Telegram; without this the job dies at the very last step
     if os.path.splitext(path)[1].lower() in VIDEO_EXTS:
-        msg = await bot.send_video(config.STORAGE_CHANNEL, FSInputFile(path), caption=caption,
+        msg = await bot.send_video(config.STORAGE_CHANNEL, FSInputFile(path, filename=name), caption=caption,
                                    parse_mode="HTML", supports_streaming=True, thumbnail=th,
                                    request_timeout=1800)
         return msg.video.file_id, True
-    msg = await bot.send_document(config.STORAGE_CHANNEL, FSInputFile(path), caption=caption,
+    msg = await bot.send_document(config.STORAGE_CHANNEL, FSInputFile(path, filename=name), caption=caption,
                                   parse_mode="HTML", thumbnail=th, request_timeout=1800)
     return msg.document.file_id, False
 
+_LOOK = "2"
+
+async def _refresh_look(rec, uid, fid, name) -> str:
+    """Give a file from the old archive its cover and name: fetch it back from
+    Telegram and store it again. Any trouble (over 20 MB, network) keeps the old one."""
+    tmp = os.path.join(config.WORK_DIR, f"look_{uuid.uuid4().hex}")
+    try:
+        os.makedirs(tmp, exist_ok=True)
+        path = os.path.join(tmp, "f" + os.path.splitext(name)[1].lower())
+        async with Bot(config.BOT_TOKEN).context() as cloud:
+            await asyncio.wait_for(cloud.download(fid, destination=path), 60)
+        thumb = await asyncio.to_thread(_cover, path, os.path.join(tmp, "t.jpg"))
+        return (await _archive(path, thumb, uid, _full_link(rec), name))[0]
+    except Exception as e:
+        log.info("old look kept [rec=%s]: %s", rec.key, type(e).__name__)
+        return fid
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+def _look_done(kind, key):
+    STORE.setdefault("look", {})[f"{kind}:{key}"] = _LOOK
+
+def _look_old(kind, key) -> bool:
+    return STORE.get("look", {}).get(f"{kind}:{key}") != _LOOK
+
 async def _send_fid(m, fid, is_video, caption, markup=None) -> bool:
-    """Send a previously-stored Telegram file by its file_id (instant, no disk)."""
+    """Reply with a previously-stored Telegram file by its file_id (instant, no disk)."""
     try:
         if is_video:
-            await m.answer_video(fid, caption=caption, supports_streaming=True, reply_markup=markup)
+            await m.reply_video(fid, caption=caption, supports_streaming=True, reply_markup=markup)
         else:
-            await m.answer_document(fid, caption=caption, reply_markup=markup)
+            await m.reply_document(fid, caption=caption, reply_markup=markup)
         return True
     except Exception:
         logging.error("send_fid failed [%s]:\n%s", fid, traceback.format_exc())
         return False
 
+async def _finish(status, failed=0):
+    """The files are the answer, so the progress message goes away; it stays only
+    to say what could not be sent."""
+    try:
+        if failed:
+            await status.edit_text(f"⚠️ {failed} فایل ارسال نشد؛ همان دکمه را دوباره بزنید.")
+        else:
+            await status.delete()
+    except Exception:
+        pass
+
 async def _show(cb: CallbackQuery, text: str, markup=MENU):
     """Edit the menu message in place (keeping its buttons) instead of sending a new one."""
     try:
-        await cb.message.edit_text(text, parse_mode="Markdown", reply_markup=markup)
+        await cb.message.edit_text(text, reply_markup=markup)
     except Exception as e:
         if "not modified" in str(e).lower():
             return
         try:
-            await cb.message.answer(text, parse_mode="Markdown", reply_markup=markup)
+            await cb.message.answer(text, reply_markup=markup)
         except Exception:
             pass
 
 panel.setup(dp, bot, db, STORE, _store_save, _video_used_today, _video_inc)
+broadcast.setup(dp, bot)
 
 @dp.message(CommandStart())
 async def start(m: Message):
     USER_MODE.pop(m.from_user.id, None)
-    await m.answer(WELCOME, parse_mode="Markdown", reply_markup=MENU)
+    await m.answer(WELCOME, reply_markup=MENU)
 
 @dp.callback_query(F.data == "menu:profile")
 async def profile(cb: CallbackQuery):
     uid = cb.from_user.id
     s = STORE["stats"].get(str(uid), {"files": 0, "wb": 0, "videos": 0})
-    quota = ("🎟 سهمیهٔ ویدیو: نامحدود (ادمین)" if uid in config.ADMINS else
-             f"🎟 سهمیهٔ ویدیوی امروز: {_video_limit(uid) - _video_used_today(uid)} از {_video_limit(uid)}")
+    if uid in config.ADMINS:
+        quota = "نامحدود"
+    else:
+        limit = _video_limit(uid)
+        quota = fa(f"{max(0, limit - _video_used_today(uid))} از {limit}") + " مانده"
+    name = " ".join((cb.from_user.full_name or "").split())[:40] or "پروفایل شما"
     await _show(cb,
-                f"👤 *پروفایلِ شما*\n\n"
-                f"🆔 شناسه: `{uid}`\n"
-                f"📄 فایل‌های دریافت‌شده: {s['files']}\n"
-                f"📝 وایت‌بردهای دریافت‌شده: {s['wb']}\n"
-                f"🎬 ویدیوهای ساخته‌شده: {s['videos']}\n"
-                f"{quota}",
-                BACK_KB)
+                f"👤 {name}\n\n"
+                f"🎬 ویدیوی امروز: {quota}\n"
+                f"🔑 شناسه: {uid}\n\n"
+                f"📥 تا الان گرفته‌اید:\n"
+                f"📄 {fa(s['files'])} جزوه و فایل\n"
+                f"📝 {fa(s['wb'])} وایت‌برد\n"
+                f"🎬 {fa(s['videos'])} ویدیو",
+                InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="📎 کپی شناسه", style="success",
+                                          copy_text=CopyTextButton(text=str(uid)))],
+                    *BACK_KB.inline_keyboard]))
+    await cb.answer()
+
+@dp.callback_query(F.data == "menu:lang")
+async def switch_language(cb: CallbackQuery):
+    """Persian <-> English; Persian is the default, so only English is stored."""
+    langs = STORE.setdefault("lang", {})
+    if langs.pop(str(cb.from_user.id), None) is None:
+        langs[str(cb.from_user.id)] = "en"
+    _store_save()
+    await _show(cb, WELCOME, MENU)
     await cb.answer()
 
 @dp.callback_query(F.data == "menu:support")
 async def support(cb: CallbackQuery):
-    await _show(cb, config.SUPPORT_TEXT or "💬 *پشتیبانی*\n\nبه‌زودی تکمیل می‌شود…", SUPPORT_KB)
+    await _show(cb, config.SUPPORT_TEXT or "💬 پشتیبانی\n\nاگر به مشکلی خوردید، دکمه زیر را بزنید.", SUPPORT_KB)
     await cb.answer()
 
 @dp.callback_query(F.data == "job_cancel")
@@ -524,7 +855,7 @@ async def job_cancel(cb: CallbackQuery):
     if task and not task.done():
         task.cancel()
         try:
-            await cb.message.edit_text("❌ عملیات لغو شد. می‌توانید لینکِ بعدی را ارسال کنید.")
+            await cb.message.edit_text("❌ لغو شد. هر وقت خواستید لینک بعدی را بفرستید.")
         except Exception:
             pass
         await cb.answer("لغو شد")
@@ -539,18 +870,21 @@ async def job_retry(cb: CallbackQuery):
         await cb.answer("درخواستی برای تلاش مجدد نیست؛ لطفاً لینک را دوباره بفرستید.", show_alert=True)
         return
     if uid in ACTIVE_USERS:
-        await cb.answer("یک کارِ شما در حال انجام است؛ کمی صبر کنید.")
+        await cb.answer("یک کار شما در حال انجام است؛ کمی صبر کنید.")
         return
     rec = Recording(host=job["host"], rec_id=job["rec_id"], token=job.get("token", ""))
     USER_FILETYPE[uid] = job.get("ftype", "all")
     LAST_USED[uid] = time.time()
     await cb.answer("در حال تلاش مجدد…")
     ACTIVE_USERS.add(uid)
-    ACTIVE_TASKS[uid] = asyncio.create_task(_run_job(cb.message, rec, job["mode"], uid))
+    link = _link_msg(cb.message)
+    run = (_run_analyze(link, rec, uid) if job["mode"] == "analyze"
+           else _run_job(link, rec, job["mode"], uid))
+    ACTIVE_TASKS[uid] = asyncio.create_task(run)
 
 @dp.callback_query(F.data == "menu:main")
 async def back_main(cb: CallbackQuery):
-    await _show(cb, "منوی اصلی — لطفاً یک گزینه را انتخاب کنید:", MENU)
+    await _show(cb, WELCOME, MENU)
     await cb.answer()
 
 @dp.callback_query(F.data.startswith("mode:"))
@@ -558,21 +892,21 @@ async def choose_mode(cb: CallbackQuery):
     uid, mode = cb.from_user.id, cb.data.split(":", 1)[1]
     if mode == "files":
         USER_MODE[uid] = "files"
-        await _show(cb, "📄 *دانلودِ اسلایدهای PDF* انتخاب شد. لطفاً لینکِ ضبط را ارسال کنید.", BACK_KB)
+        await _show(cb, "📄 دانلود اسلایدهای PDF انتخاب شد. لطفاً لینک ضبط را ارسال کنید.", BACK_KB)
         await cb.answer()
         return
     if mode == "video" and not (config.ALLOW_VIDEO or uid in config.ADMINS):
-        await _show(cb, "🎬 ساختِ ویدیو در حال حاضر غیرفعال است؛ لطفاً از «📂 دانلود فایل‌ها» استفاده کنید.", BACK_KB)
+        await _show(cb, "🎬 ساخت ویدیو در حال حاضر غیرفعال است؛ لطفاً از «📂 دانلود فایل‌ها» استفاده کنید.", BACK_KB)
         await cb.answer()
         return
     USER_MODE[uid] = mode
     if mode == "wb":
-        msg = ("📝 حالتِ *دانلود وایت‌برد* انتخاب شد. لطفاً لینکِ ضبطِ وایت‌بردی را ارسال کنید؛ "
+        msg = ("📝 حالت دانلود وایت‌برد انتخاب شد. لطفاً لینک ضبط وایت‌بردی را ارسال کنید؛ "
                "نوشته‌های استاد به PDF تبدیل می‌شود.")
     else:
         left = _video_limit(uid) - _video_used_today(uid)
-        msg = (f"🎬 حالتِ *ساخت ویدیوی آرشیو* انتخاب شد. لطفاً لینکِ ضبط را ارسال کنید.\n"
-               f"⚠️ ساخت ویدیو چند دقیقه زمان می‌برد. سهمیهٔ امروزِ شما: {left} از {_video_limit(uid)}.")
+        msg = (f"🎬 حالت ساخت ویدیوی آرشیو انتخاب شد. لطفاً لینک ضبط را ارسال کنید.\n"
+               f"⚠️ ساخت ویدیو چند دقیقه زمان می‌برد. سهمیه امروز شما: {left} از {_video_limit(uid)}.")
     await _show(cb, msg, BACK_KB)
     await cb.answer()
 
@@ -582,11 +916,11 @@ async def send_audio_format(cb: CallbackQuery):
     _, fmt, rec_id = cb.data.split(":", 2)
     src = os.path.join(config.CACHE_DIR, f"{rec_id}.m4a")
     if not os.path.exists(src):
-        await cb.answer("فایلِ صوتی منقضی شد؛ لطفاً دوباره لینک را بفرستید.", show_alert=True)
+        await cb.answer("فایل صوتی منقضی شد؛ لطفاً دوباره لینک را بفرستید.", show_alert=True)
         return
     await cb.answer("در حال آماده‌سازی…")
     try:
-        await cb.message.edit_text(f"📤 در حال ارسالِ صدا ({fmt.upper()})…")
+        await cb.message.edit_text(f"📤 در حال ارسال صدا ({fmt.upper()})…")
     except Exception:
         pass
     out = src
@@ -599,15 +933,15 @@ async def send_audio_format(cb: CallbackQuery):
     _BYTES.setdefault(uid, {})["ul"] = os.path.getsize(out)
     ok = False
     try:
-        await cb.message.answer_document(FSInputFile(out, filename=f"{rec_id}.{fmt}"),
+        await cb.message.answer_document(FSInputFile(out, filename=_file_name(rec_id, "Class audio", f".{fmt}")),
                                          caption=_caption("🎧 صدای کلاس", rec_id),
                                          reply_markup=_report_kb(rec_id))
         ok = True
     except Exception:
         logging.error("audio send failed:\n%s", traceback.format_exc())
     try:
-        await cb.message.edit_text(f"✅ فایلِ صوتی ({fmt.upper()}) ارسال شد. (/start)" if ok
-                                   else "❌ ارسالِ فایلِ صوتی ناموفق بود؛ دوباره تلاش کنید.")
+        await cb.message.edit_text(f"✅ فایل صوتی ({fmt.upper()}) ارسال شد." if ok
+                                   else "❌ ارسال فایل صوتی ناموفق بود؛ دوباره تلاش کنید.")
     except Exception:
         pass
     if ok:
@@ -615,58 +949,211 @@ async def send_audio_format(cb: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("report:"))
 async def report_start(cb: CallbackQuery):
-    uid = cb.from_user.id
-    PENDING_REPORT[uid] = cb.data.split(":", 1)[1]
-    await cb.message.answer(
-        "🛑 *گزارشِ مشکل*\n\nاگر مایل بودید، خلاصهٔ مشکل را در یک پیام بنویسید (اختیاری).\n"
-        "برای ثبتِ بدونِ توضیح، /skip را بفرستید.", parse_mode="Markdown")
+    await cb.message.answer("❗ گزارش مشکل\n\nمشکل کدام است؟",
+                            reply_markup=_symptom_kb(cb.data.split(":", 1)[1]))
     await cb.answer()
 
-@dp.message(lambda m: m.from_user and m.from_user.id in PENDING_REPORT)
+@dp.callback_query(F.data.startswith("rsym:"))
+async def report_symptom(cb: CallbackQuery):
+    uid = cb.from_user.id
+    _, code, rec_id = cb.data.split(":", 2)
+    label = dict(_symptoms_for(rec_id)).get(code, code)
+    REPORTS.start(uid, rec_id, symptom=label)
+    try:
+        await cb.message.edit_text(
+            f"❗ {label}\n\n" + (
+                NEED_TEXT if label == OTHER else
+            "اگر توضیحی دارید در یک پیام بنویسید، وگرنه /skip را بزنید."))
+    except Exception:
+        pass
+    if rec_id != "support" and _store_get("video", rec_id):
+        await cb.message.answer(
+            "می‌خواهید ویدیو همین حالا از نو ساخته شود؟",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                text="🔄 ساخت دوباره", callback_data=f"vrebuild:{rec_id}", style="success")]]))
+    await cb.answer()
+
+@dp.callback_query(F.data.startswith("vrebuild:"))
+async def video_rebuild(cb: CallbackQuery):
+    """Drop the archived video and build it again: a bad build used to be served
+    from the archive for ever, with no way for anyone to get a fresh one."""
+    uid = cb.from_user.id
+    rec_id = cb.data.split(":", 1)[1]
+    if uid in ACTIVE_USERS:
+        await cb.answer("یک کار شما در حال انجام است؛ کمی صبر کنید.")
+        return
+    if STORE.get("video", {}).pop(rec_id, None) is not None:
+        _store_save()
+    job = LAST_JOB.get(uid)
+    if not job or job.get("key") != rec_id:
+        await cb.answer()
+        try:
+            await cb.message.edit_text("🗑 نسخه قبلی کنار گذاشته شد\n\n"
+                                       "لینک کلاس را دوباره بفرستید تا از نو ساخته شود.")
+        except Exception:
+            pass
+        return
+    rec = Recording(host=job["host"], rec_id=job["rec_id"], token=job.get("token", ""))
+    LAST_USED[uid] = time.time()
+    await cb.answer("در حال ساخت دوباره…")
+    ACTIVE_USERS.add(uid)
+    ACTIVE_TASKS[uid] = asyncio.create_task(_run_job(cb.message, rec, "video", uid))
+
+@dp.message(lambda m: m.from_user and REPORTS.active(m.from_user.id)
+            and accepts_as_report_text(m.text, LINK_RE))
 async def handle_report_text(m: Message):
     uid = m.from_user.id
-    rec_id = PENDING_REPORT.pop(uid, "?")
-    summary = (m.text or "").strip()[:1000]
-    if not summary or summary == "/skip":
-        summary = "— (بدونِ توضیح)"
+    pending = REPORTS.take(uid)
+    if pending is None:
+        return await fallback(m)
+    if pending.symptom == OTHER and (m.text or "").strip() in ("", "/skip"):
+        REPORTS.start(uid, pending.rec_id, symptom=pending.symptom)
+        return await m.reply(NEED_TEXT)
     u = m.from_user
     who = f"@{u.username}" if u.username else (u.full_name or "—")
-    text = (f"#Boy 🛑 گزارشِ مشکل\n"
-            f"👤 {who}  ({uid})\n"
-            f"🎬 ضبط: {rec_id}\n"
-            f"────────\n{summary}")
+    rec_id = pending.rec_id
+    text = format_report(who, uid, rec_id, m.text or "", RECENT_JOBS.get(uid, rec_id),
+                         STORE.get("meta", {}).get(rec_id, {}), PKGS.kept(rec_id),
+                         pending.symptom)
+    log.info("report: uid=%s rec=%s", uid, rec_id)
     try:
         if config.STORAGE_CHANNEL:
             await bot.send_message(config.STORAGE_CHANNEL, text)
     except Exception:
         logging.error("report forward failed:\n%s", traceback.format_exc())
-    await m.reply("✅ گزارشِ شما ثبت و برای بررسی ارسال شد.")
+    await m.reply("✅ گزارش شما رسید؛ بررسی می‌کنیم.")
+
+WAITING: dict[int, deque] = {}
+MAX_WAITING = 5
 
 @dp.message(F.text.regexp(LINK_RE.pattern))
 async def handle_link(m: Message):
     uid = m.from_user.id
-    if uid in ACTIVE_USERS:
-        await m.reply("⚠️ یک درخواستِ شما در حال انجام است؛ لطفاً تا پایانِ آن صبر کنید "
-                      "(یا با دکمهٔ «لغو» متوقفش کنید).")
+    REPORTS.cancel(uid)
+    link = LINK_RE.search(m.text).group(0)
+    if BBB_RE.search(link):
+        await m.reply("❌ این لینک برای BigBlueButton است\n\nربات فقط کلاس‌های Adobe Connect را می‌خواند.")
         return
-    if uid not in USER_MODE:
-        await m.answer("ℹ️ ابتدا نوعِ خروجیِ موردنظر را از منو انتخاب کنید، سپس لینک را ارسال کنید:",
-                       reply_markup=MENU)
-        return
-    wait = config.USER_COOLDOWN - (time.time() - LAST_USED.get(uid, 0))
-    if wait > 0:
-        await m.reply(f"⏳ لطفاً کمی صبر کنید؛ {int(wait)+1} ثانیهٔ دیگر دوباره ارسال کنید.")
-        return
-    rec = parse_recording_url(LINK_RE.search(m.text).group(0))
+    rec = parse_recording_url(link)
     if not is_valid_recording(rec):
-        await m.reply("❌ لینکِ معتبرِ ضبطِ ادوبی کانکت بفرستید — آدرسِ کاملِ جلسه را از مرورگر کپی کنید.")
+        await m.reply("❌ لینک کامل نیست\n\nضبط کلاس را باز کنید و آدرس بالای مرورگر را کامل کپی کنید.")
         return
-    mode = USER_MODE[uid]
-    if mode == "video" and not (config.ALLOW_VIDEO or uid in config.ADMINS):
-        mode = "slides"
+    if uid in ACTIVE_USERS:
+        q = WAITING.setdefault(uid, deque())
+        if len(q) >= MAX_WAITING:
+            await m.reply(f"⚠️ {fa(MAX_WAITING)} لینک در نوبت دارید؛ آماده که شدند بقیه را بفرستید.")
+            return
+        q.append((m, rec))
+        await m.reply("🕓 لینک رسید؛ بعد از کار فعلی سراغش می‌روم.")
+        return
+    _start_link(m, rec, uid)
+
+def _start_link(m, rec, uid):
+    ACTIVE_USERS.add(uid)
+    ACTIVE_TASKS[uid] = asyncio.create_task(_run_analyze(m, rec, uid))
+
+def _next_link(uid):
+    """A job of this user ended: read the next link they sent meanwhile."""
+    q = WAITING.get(uid)
+    if q:
+        _start_link(*q.popleft(), uid)
+    if not q:
+        WAITING.pop(uid, None)
+
+async def _run_analyze(m, rec, uid):
+    """Read the class once, then show only the outputs it actually has."""
+    try:
+        status = await m.reply("🔎 در حال خواندن کلاس…")
+    except BaseException:
+        ACTIVE_USERS.discard(uid)
+        ACTIVE_TASKS.pop(uid, None)
+        WAITING.pop(uid, None)
+        return
+    ACTIVE_STATUS[uid] = status
+    prog, stop = _Prog(), asyncio.Event()
+    if SLIDES_SEM.locked():
+        prog.queued = True
+        prog.label = "یک کلاس دیگر در حال دریافت است؛ بعدش نوبت شماست."
+    ACTIVE_STOP[uid] = stop
+    poller = asyncio.create_task(_poll(status, prog, stop))
+    try:
+        await asyncio.sleep(max(0, config.USER_COOLDOWN - (time.time() - LAST_USED.get(uid, 0))))
+        LAST_USED[uid] = time.time()
+        async with SLIDES_SEM:
+            prog.set(L_FETCH, 0)
+            rec, client, zf = await _open_link(rec, uid, prog)
+            prog.set("🔎 در حال بررسی محتوای کلاس…", 94)
+            caps = await asyncio.to_thread(_capabilities, zf)
+            meta = STORE["meta"].get(rec.key, {})
+            if not (meta.get("name") or meta.get("at")):
+                try:
+                    info = await asyncio.to_thread(client.class_info, rec.rec_id)
+                except Exception:
+                    info = {}
+                if caps["title"] and not info.get("name"):
+                    info["name"] = _clean_title(caps["title"])
+                info = {k: v for k, v in info.items() if v}
+                if info:
+                    _meta_put(rec.key, **info)
+            if caps["ppt"]:
+                try:
+                    if await asyncio.to_thread(_ppt_access, client, zf) == "gone":
+                        caps["ppt"] = []
+                except Exception as e:
+                    log.warning("ppt probe failed [rec=%s]: %s", rec.key, e)
+        stop.set(); await poller
+        _recall_put(rec)
+        kb = _caps_keyboard(rec.key, caps, uid)
+        if not kb.inline_keyboard:
+            await status.edit_text("ℹ️ این کلاس چیزی برای دانلود ندارد.")
+            return
+        await status.edit_text(_caps_text(caps, rec.key), reply_markup=kb)
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:
+        stop.set()
+        if isinstance(e, LinkProblem):
+            log.info("link refused [host=%s rec=%s uid=%s]: %s", rec.host, rec.rec_id, uid, e)
+        else:
+            log.error("analyze failed [rec=%s uid=%s]\n%s", rec.key, uid, traceback.format_exc())
+        markup = None
+        if _is_transient(e):
+            _retry_put(uid, m.chat.id, rec, "analyze", "all")
+            markup = RETRY_KB
+        try:
+            await status.edit_text(_friendly_error(e), reply_markup=markup)
+        except Exception:
+            pass
+    finally:
+        stop.set()
+        if not poller.done():
+            await poller
+        ACTIVE_USERS.discard(uid)
+        ACTIVE_TASKS.pop(uid, None)
+        ACTIVE_STOP.pop(uid, None)
+        ACTIVE_STATUS.pop(uid, None)
+        _next_link(uid)
+
+def _link_msg(m):
+    """The user's link message that `m` replied to, so results reply to it too."""
+    return m.reply_to_message or m
+
+@dp.callback_query(F.data.startswith("act:"))
+async def act_pick(cb: CallbackQuery):
+    uid = cb.from_user.id
+    _, mode, rec_id = cb.data.split(":", 2)
+    if uid in ACTIVE_USERS:
+        await cb.answer("یک کار شما در حال انجام است؛ کمی صبر کنید.")
+        return
+    rc = RECALL.get(rec_id)
+    if not rc:
+        await cb.answer("این کلاس منقضی شد؛ لطفاً دوباره لینک را بفرستید.", show_alert=True)
+        return
+    rec = rc[0]
+    await cb.answer("در حال آماده‌سازی…")
     LAST_USED[uid] = time.time()
     ACTIVE_USERS.add(uid)
-    ACTIVE_TASKS[uid] = asyncio.create_task(_run_job(m, rec, mode, uid))
+    ACTIVE_TASKS[uid] = asyncio.create_task(_run_job(_link_msg(cb.message), rec, mode, uid))
 
 _BYTES: dict[int, dict] = {}
 
@@ -677,20 +1164,24 @@ def _track_dl(uid, t):
 async def _run_job(m, rec, mode, uid):
     ok = False
     _BYTES[uid] = {"dl": 0, "ul": 0}
-    log.info("job start: uid=%s mode=%s rec=%s", uid, mode, rec.rec_id)
+    log.info("job start: uid=%s mode=%s rec=%s", uid, mode, rec.key)
     try:
-        # an uppercase id is a meeting-room link (IAU summer term), not a recording;
-        # swap in the room's newest recording so the normal pipeline (and its cache,
-        # keyed by the real rec_id) just works. Lowercase links skip this entirely.
+        if rec.host not in _ROUTES:
+            await asyncio.to_thread(_pick_route, rec)
         if re.search(r"[A-Z]", rec.rec_id):
-            rid = await asyncio.to_thread(resolve_room_recording, rec, config.IRAN_PROXY)
+            rid = await asyncio.to_thread(resolve_room_recording, rec, _proxy_for(rec.host))
             if rid and rid != rec.rec_id:
-                log.info("room link resolved: %s -> %s", rec.rec_id, rid)
+                log.info("room link resolved: %s -> %s", rec.key, rid)
                 rec = Recording(host=rec.host, rec_id=rid, token=rec.token)
+        RECENT_JOBS.note(uid, rec.key, mode=mode, host=rec.host, src="—", builder="—", out="—")
+        LAST_JOB[uid] = {"host": rec.host, "rec_id": rec.rec_id, "key": rec.key,
+                         "token": rec.token, "mode": mode}
         if mode == "video":
             await do_video(m, rec, uid)
         elif mode == "wb":
             await do_whiteboard(m, rec, uid)
+        elif mode == "ppt":
+            await do_ppt(m, rec, uid)
         else:
             await do_files(m, rec, USER_FILETYPE.get(uid, "all"), uid)
         ok = True
@@ -698,7 +1189,7 @@ async def _run_job(m, rec, mode, uid):
         pass
     except Exception as e:
         log.error("job failed [rec=%s mode=%s uid=%s]\n%s",
-                  rec.rec_id, mode, uid, traceback.format_exc())
+                  rec.key, mode, uid, traceback.format_exc())
         markup = None
         if _is_transient(e):
             _retry_put(uid, m.chat.id, rec, mode, USER_FILETYPE.get(uid, "all"))
@@ -716,7 +1207,7 @@ async def _run_job(m, rec, mode, uid):
             except Exception:
                 pass
     finally:
-        log.info("job done: uid=%s mode=%s rec=%s ok=%s", uid, mode, rec.rec_id, ok)
+        log.info("job done: uid=%s mode=%s rec=%s ok=%s", uid, mode, rec.key, ok)
         try:
             b = _BYTES.pop(uid, {})
             db.add_link(uid, rec.rec_id, rec.host, rec.token, mode, ok,
@@ -730,46 +1221,68 @@ async def _run_job(m, rec, mode, uid):
         if ok:
             USER_MODE.pop(uid, None)
             _retry_pop(uid)
+        _next_link(uid)
+
+def _shared_files(zf) -> list:
+    try:
+        return find_shared_files(zf.read("mainstream.xml").decode("utf-8", "replace"))
+    except Exception:
+        return []
 
 async def do_files(m, rec, ftype, uid):
     status = await m.reply("🔎 در حال بررسی…")
     ACTIVE_STATUS[uid] = status
-    manifest = _store_get("files", rec.rec_id)
+    manifest = known = _store_get("files", rec.key)
+    if manifest and time.time() - STORE.get("partial", {}).get(rec.key, time.time()) > 3600:
+        manifest = None
+    RECENT_JOBS.note(uid, rec.key, src="archive" if manifest is not None else "fresh",
+                     builder="local")
 
     if manifest is None:
         prog, stop = _Prog(), asyncio.Event()
         if SLIDES_SEM.locked():
             prog.queued = True
-            prog.label = "یک دانلودِ دیگر روی سرور در حال انجام است؛ به‌نوبت شروع می‌شود."
+            prog.label = "یک کلاس دیگر در حال دریافت است؛ بعدش نوبت شماست."
         ACTIVE_STOP[uid] = stop
         poller = asyncio.create_task(_poll(status, prog, stop))
-        tmp = os.path.join(config.WORK_DIR, f"{rec.rec_id}_files")
+        tmp = os.path.join(config.WORK_DIR, f"{rec.key}_{uid}_files")
         try:
             async with SLIDES_SEM:
                 shutil.rmtree(tmp, ignore_errors=True)
-                client = ConnectClient(rec.host, rec.token, proxy=config.IRAN_PROXY)
+                client = ConnectClient(rec.host, rec.token, proxy=_proxy_for(rec.host))
                 prog.set(L_FETCH, 0)
-                zf = await asyncio.to_thread(client.open_package, rec.rec_id,
-                                             lambda g, t: (_track_dl(uid, t), prog.set(L_FETCH, (g / t * 70) if t else 35)))
+                zf = await _open_package_cached(client, rec,
+                                         lambda g, t: (_track_dl(uid, t), prog.set(L_FETCH, (g / t * 70) if t else 35)))
                 prog.set(L_PREP, 75)
                 saved = await asyncio.to_thread(download_slides, client, rec.rec_id, tmp, zf,
-                                                lambda i, t: prog.set(L_PREP, 75 + i / t * 20), {".pdf"})
+                                                lambda i, t: prog.set(L_PREP, 75 + i / t * 20))
+                shared = len(await asyncio.to_thread(_shared_files, zf))
             stop.set(); await poller
-            if not saved:
+            if not saved and not known:
                 await status.edit_text(
-                    "ℹ️ این جلسه هیچ اسلایدِ PDFی نداشت.\n"
-                    "اگر استاد روی وایت‌برد نوشته است، «📝 دانلود وایت‌برد» را انتخاب کنید.\n"
-                    "(پاورپوینتِ ارائه‌شده از سمتِ وادانا قابلِ دانلود نیست.) (/start)")
+                    "⚠️ فایل‌های این کلاس دانلود نشد\n\n"
+                    "کلاس را دوباره باز کنید و لینک تازه‌اش را بفرستید. اگر باز هم نشد، فایل‌ها از سرور دانشگاه پاک شده‌اند."
+                    if shared else
+                    "ℹ️ این کلاس جزوه یا فایلی ندارد\n\n"
+                    "اگر استاد روی تخته نوشته، «وایت‌برد» را بزنید.")
                 return
             _BYTES.setdefault(uid, {})["ul"] = sum(os.path.getsize(p) for p in saved)
             manifest = []
+            if len(saved) <= len(known or []):
+                saved, manifest = [], list(known)
             allf = sorted(saved)
             for i, p in enumerate(allf, 1):
-                await status.edit_text(f"📤 در حال ذخیره‌سازی در آرشیو… {i} از {len(allf)}")
-                fid, isv = await _archive(p, uid=uid, link=_full_link(rec))
+                await status.edit_text(f"📤 در حال آماده‌سازی فایل {fa(i)} از {fa(len(allf))}…")
+                th = await asyncio.to_thread(_cover, p, os.path.join(tmp, "_cover.jpg"))
+                fid, isv = await _archive(p, th, uid, _full_link(rec))
                 manifest.append({"name": os.path.basename(p), "cat": category_of(p), "fid": fid, "v": isv})
-            _store_put("files", rec.rec_id, manifest)
-            _meta_put(rec.rec_id, date=_today_fa())
+            if len(manifest) < shared:
+                STORE.setdefault("partial", {})[rec.key] = time.time()
+            else:
+                STORE.get("partial", {}).pop(rec.key, None)
+            if saved:
+                _look_done("files", rec.key)
+            _store_put("files", rec.key, manifest)
         finally:
             stop.set()
             if not poller.done():
@@ -777,76 +1290,168 @@ async def do_files(m, rec, ftype, uid):
             shutil.rmtree(tmp, ignore_errors=True)
 
     pick = manifest if ftype == "all" else [it for it in manifest if it["cat"] == ftype]
-    seen, items = set(), []          # drop dup names baked into old cached manifests
+    seen, items = set(), []
     for it in pick:
         if it["name"] not in seen:
             seen.add(it["name"])
             items.append(it)
     if not items:
-        label = "همهٔ فایل‌ها" if ftype == "all" else FT_LABEL.get(ftype, "فایل")
-        await status.edit_text(f"ℹ️ فایلی از نوعِ «{label}» در این جلسه پیدا نشد.\n"
-                               "می‌توانید نوعِ دیگری انتخاب کنید یا /start را بزنید.")
+        label = "همه فایل‌ها" if ftype == "all" else FT_LABEL.get(ftype, "فایل")
+        await status.edit_text(f"ℹ️ فایلی از نوع «{label}» در این جلسه پیدا نشد.\n"
+                               "خروجی‌های دیگر را از همان دکمه‌ها بگیرید.")
         return
-    await status.edit_text(f"📤 در حال ارسال… ({len(items)} فایل)")
+    await status.edit_text(f"📤 در حال ارسال {fa(len(items))} فایل…")
+    if _look_old("files", rec.key):
+        for it in items:
+            if not it.get("v"):
+                it["fid"] = await _refresh_look(rec, uid, it["fid"], it["name"])
+        _look_done("files", rec.key)
+        _store_save()
+    n = len(items)
     sent = sum([await _send_fid(m, it["fid"], it.get("v", False),
-                                _caption(it["name"], rec.rec_id, with_size=False))
-                for it in items])
+                                _caption(fa(f"📄 جزوه {i} از {n}") if n > 1 else "📄 جزوه کلاس", rec.key),
+                                markup=_report_kb(rec.key))
+                for i, it in enumerate(items, 1)])
+    RECENT_JOBS.note(uid, rec.key, out=f"files:{sent}/{len(items)}")
     for _ in range(sent):
         _stat(uid, "files")
-    await status.edit_text(f"✅ {sent} فایل ارسال شد.\nبرای ضبطِ بعدی /start را بزنید.",
-                           reply_markup=_report_kb(rec.rec_id))
+    await _finish(status, len(items) - sent)
 
-async def do_whiteboard(m, rec, uid):
+def _pptx_filename(names, key) -> str:
+    """The presentation's own name, else one made from the class."""
+    stem = _clean_title(names[0]) if names else ""
+    return f"{stem}.pptx" if stem else _file_name(key, "PowerPoint", ".pptx")
+
+async def do_ppt(m, rec, uid):
     status = await m.reply("🔎 در حال بررسی…")
     ACTIVE_STATUS[uid] = status
 
-    fid = _store_get("wb", rec.rec_id)
+    fid = _store_get("ppt", rec.key)
+    RECENT_JOBS.note(uid, rec.key, src="archive" if fid else "fresh", builder="local", out="pptx")
     if fid:
-        await status.edit_text("📤 در حال ارسال… (از آرشیو)")
-        if await _send_fid(m, fid, False, _caption("📝 وایت‌بردِ کلاس", rec.rec_id),
-                           markup=_report_kb(rec.rec_id)):
-            _stat(uid, "wb")
-            await status.edit_text("✅ فایلِ PDFِ وایت‌برد ارسال شد. (/start)")
+        await status.edit_text("📤 در حال ارسال…")
+        if await _send_fid(m, fid, False, _caption("📊 پاورپوینت کلاس", rec.key),
+                           markup=_report_kb(rec.key)):
+            _stat(uid, "files")
+            await _finish(status)
             return
-        STORE["wb"].pop(rec.rec_id, None)
+        STORE.get("ppt", {}).pop(rec.key, None)
         _store_save()
 
     prog, stop = _Prog(), asyncio.Event()
     if SLIDES_SEM.locked():
         prog.queued = True
-        prog.label = "یک دانلودِ دیگر روی سرور در حال انجام است؛ به‌نوبت شروع می‌شود."
+        prog.label = "یک کلاس دیگر در حال دریافت است؛ بعدش نوبت شماست."
     ACTIVE_STOP[uid] = stop
     poller = asyncio.create_task(_poll(status, prog, stop))
-    work = os.path.join(config.WORK_DIR, f"{rec.rec_id}_wb")
+    work = os.path.join(config.WORK_DIR, f"{rec.key}_{uid}_ppt")
+    L_SLIDES = "📊 در حال بازسازی اسلایدها…"
+    try:
+        async with SLIDES_SEM:
+            shutil.rmtree(work, ignore_errors=True)
+            os.makedirs(work, exist_ok=True)
+            client = ConnectClient(rec.host, rec.token, proxy=_proxy_for(rec.host))
+            prog.set(L_FETCH, 0)
+            zf = await _open_package_cached(client, rec,
+                                            lambda g, t: (_track_dl(uid, t), prog.set(L_FETCH, (g / t * 25) if t else 12)))
+            prog.set(L_SLIDES, 30)
+
+            def build():
+                slides, names = pres_mod.render_all(
+                    client, zf, 2.0,
+                    lambda d, t: prog.set(L_SLIDES, 30 + (d / t * 60 if t else 0)))
+                if not slides:
+                    return None
+                out = os.path.join(work, _pptx_filename(names, rec.key))
+                pres_mod.save_pptx(slides, out)
+                cover = slides[0].convert("RGB")
+                cover.thumbnail((320, 320))
+                cover.save(os.path.join(work, "thumb.jpg"), "JPEG", quality=85)
+                return out
+
+            out = await asyncio.to_thread(build)
+        stop.set(); await poller
+        if not out:
+            if await asyncio.to_thread(_ppt_access, client, zf) == "login":
+                await status.edit_text("🔑 برای پاورپوینت لینک تازه لازم است\n\nوارد سامانه دانشگاه شوید، "
+                                       "کلاس را دوباره باز کنید و لینک تازه را بفرستید.")
+            else:
+                await status.edit_text("ℹ️ پاورپوینت این کلاس روی سرور دانشگاه نیست\n\n"
+                                       "خروجی‌های دیگر را از همان دکمه‌ها بگیرید.")
+            return
+        await status.edit_text("📤 در حال ارسال…")
+        sz = os.path.getsize(out)
+        _meta_put(rec.key, date=_today_fa(), size=sz)
+        _BYTES.setdefault(uid, {})["ul"] = sz
+        fid, _ = await _archive(out, os.path.join(work, "thumb.jpg"), uid, _full_link(rec))
+        _store_put("ppt", rec.key, fid)
+        sent = await _send_fid(m, fid, False, _caption("📊 پاورپوینت کلاس", rec.key),
+                        markup=_report_kb(rec.key))
+        _stat(uid, "files")
+        await _finish(status, 0 if sent else 1)
+    finally:
+        stop.set()
+        if not poller.done():
+            await poller
+        shutil.rmtree(work, ignore_errors=True)
+
+async def do_whiteboard(m, rec, uid):
+    status = await m.reply("🔎 در حال بررسی…")
+    ACTIVE_STATUS[uid] = status
+
+    fid = _store_get("wb", rec.key)
+    RECENT_JOBS.note(uid, rec.key, src="archive" if fid else "fresh", builder="local", out="pdf")
+    if fid:
+        await status.edit_text("📤 در حال ارسال…")
+        if _look_old("wb", rec.key):
+            fid = await _refresh_look(rec, uid, fid, _file_name(rec.key, "Whiteboard", ".pdf"))
+            _look_done("wb", rec.key)
+            _store_put("wb", rec.key, fid)
+        if await _send_fid(m, fid, False, _caption("📝 وایت‌برد کلاس", rec.key),
+                           markup=_report_kb(rec.key)):
+            _stat(uid, "wb")
+            await _finish(status)
+            return
+        STORE["wb"].pop(rec.key, None)
+        _store_save()
+
+    prog, stop = _Prog(), asyncio.Event()
+    if SLIDES_SEM.locked():
+        prog.queued = True
+        prog.label = "یک کلاس دیگر در حال دریافت است؛ بعدش نوبت شماست."
+    ACTIVE_STOP[uid] = stop
+    poller = asyncio.create_task(_poll(status, prog, stop))
+    work = os.path.join(config.WORK_DIR, f"{rec.key}_{uid}_wb")
     tmp = os.path.join(work, "wb.pdf")
     thumb = os.path.join(work, "thumb.jpg")
     try:
         async with SLIDES_SEM:
             shutil.rmtree(work, ignore_errors=True)
             os.makedirs(work, exist_ok=True)
-            client = ConnectClient(rec.host, rec.token, proxy=config.IRAN_PROXY)
+            client = ConnectClient(rec.host, rec.token, proxy=_proxy_for(rec.host))
             prog.set(L_FETCH, 0)
-            zf = await asyncio.to_thread(client.open_package, rec.rec_id,
-                                         lambda g, t: (_track_dl(uid, t), prog.set(L_FETCH, (g / t * 72) if t else 35)))
+            zf = await _open_package_cached(client, rec,
+                                     lambda g, t: (_track_dl(uid, t), prog.set(L_FETCH, (g / t * 72) if t else 35)))
             prog.set(L_WB_RENDER, 80)
             pdfs = await asyncio.to_thread(download_slides, client, rec.rec_id,
                                            os.path.join(work, "pdfs"), zf, None, {".pdf"})
             result = await asyncio.to_thread(wb_mod.make_pdf, zf, tmp, 6, thumb, pdfs or None)
         stop.set(); await poller
         if result is None:
-            await status.edit_text("ℹ️ این ضبط، وایت‌برد نداشت.\n"
-                                   "احتمالاً اسلاید بوده است — لطفاً «📂 دانلود فایل‌ها» را انتخاب کنید. (/start)")
+            await status.edit_text("ℹ️ این کلاس وایت‌برد ندارد\n\n"
+                                   "احتمالاً استاد اسلاید نشان داده؛ «جزوه و فایل‌ها» را بزنید.")
             return
-        await status.edit_text("📤 در حال ذخیره و ارسال…")
+        await status.edit_text("📤 در حال ارسال…")
         sz = os.path.getsize(tmp)
-        _meta_put(rec.rec_id, date=_today_fa(), size=sz)
+        _meta_put(rec.key, date=_today_fa(), size=sz)
         _BYTES.setdefault(uid, {})["ul"] = sz
-        fid, _ = await _archive(tmp, thumb, uid, _full_link(rec))
-        _store_put("wb", rec.rec_id, fid)
-        await _send_fid(m, fid, False, _caption("📝 وایت‌بردِ کلاس", rec.rec_id),
-                        markup=_report_kb(rec.rec_id))
+        fid, _ = await _archive(tmp, thumb, uid, _full_link(rec), _file_name(rec.key, "Whiteboard", ".pdf"))
+        _look_done("wb", rec.key)
+        _store_put("wb", rec.key, fid)
+        sent = await _send_fid(m, fid, False, _caption("📝 وایت‌برد کلاس", rec.key),
+                        markup=_report_kb(rec.key))
         _stat(uid, "wb")
-        await status.edit_text("✅ فایلِ PDFِ وایت‌برد ارسال شد. (/start)")
+        await _finish(status, 0 if sent else 1)
     finally:
         stop.set()
         if not poller.done():
@@ -881,132 +1486,148 @@ async def _offload_video(rec, prog, stop):
     Returns the mp4 path the node produced, or None to fall back to a local render
     (node timed out, failed, or the user cancelled). Never raises through to the
     caller's local path."""
-    job_id = f"{rec.rec_id}-{uuid.uuid4().hex[:8]}"
+    job_id = f"{rec.key}-{uuid.uuid4().hex[:8]}"
     jobs_dir = os.path.join(config.NODE_DIR, "jobs")
     os.makedirs(jobs_dir, exist_ok=True)
     pkg_path = os.path.join(jobs_dir, f"{job_id}.zip")
-    client = ConnectClient(rec.host, rec.token, proxy=config.IRAN_PROXY)
+    client = ConnectClient(rec.host, rec.token, proxy=_proxy_for(rec.host))
     prog.set(L_FETCH, 0)
-    data = await asyncio.to_thread(client.download_package_bytes, rec.rec_id,
-                                   lambda g, t: prog.set(L_FETCH, (g / t * 25) if t else 12))
+    data = await _fetch_package(client, rec,
+                                lambda g, t: prog.set(L_FETCH, (g / t * 25) if t else 12))
     await asyncio.to_thread(build_job_bundle, pkg_path, data, client, rec.rec_id)
     ev = asyncio.Event()
     NODE_EVENTS[job_id] = ev
-    REG.enqueue(job_id, pkg_path, rec.rec_id)
-    prog.set("🛰 به نودِ کارگر سپرده شد؛ در حال پردازش…", 30)
+    REG.enqueue(job_id, pkg_path, rec.key)
+    prog.set("🎬 در حال ساخت ویدیو…", 30)
     try:
         deadline = time.monotonic() + config.CLAIM_TTL
+        seen = None
         while not ev.is_set() and not stop.is_set() and time.monotonic() < deadline:
             try:
                 await asyncio.wait_for(ev.wait(), timeout=2.0)
             except asyncio.TimeoutError:
                 pass
             p = REG.get_progress(job_id)
+            if p and p != seen:
+                seen, deadline = p, time.monotonic() + config.CLAIM_TTL
             if p:
                 prog.set(STAGE.get(p[0], p[0]), 30 + min(p[1], 100) * 0.6)
-        REG.pop_failed(job_id)
         return REG.pop_result(job_id)
     finally:
+        REG.drop(job_id)
         NODE_EVENTS.pop(job_id, None)
         try:
             os.remove(pkg_path)
         except OSError:
             pass
 
+def _prune_audio(cap=10 * 1024 ** 3):
+    """Keep the newest extracted audio, up to `cap` bytes."""
+    files = [e for e in os.scandir(config.CACHE_DIR) if e.name.endswith((".m4a", ".mp3"))]
+    total = 0
+    for e in sorted(files, key=lambda e: e.stat().st_mtime, reverse=True):
+        total += e.stat().st_size
+        if total > cap:
+            os.remove(e.path)
+
 async def do_video(m, rec, uid):
     status = await m.reply("🔎 در حال بررسی…")
     ACTIVE_STATUS[uid] = status
 
-    fid = _store_get("video", rec.rec_id)
+    fid = _store_get("video", rec.key)
     if fid:
-        await status.edit_text("📤 در حال ارسال… (از آرشیو)")
-        if await _send_fid(m, fid, True, _caption("🎬 ویدیوی آرشیوِ کلاس", rec.rec_id, with_dur=True),
-                           markup=_report_kb(rec.rec_id)):
-            await status.edit_text("✅ ویدیو ارسال شد. (/start)")
+        meta = STORE.get("meta", {}).get(rec.key, {})
+        RECENT_JOBS.note(uid, rec.key, src="archive",
+                         builder=meta.get("vbuilder", "—"), out=meta.get("vout", "—"))
+        await status.edit_text("📤 در حال ارسال…")
+        if await _send_fid(m, fid, True, _caption("🎬 ویدیوی کلاس", rec.key, with_dur=True),
+                           markup=_report_kb(rec.key)):
+            await _finish(status)
             return
-        STORE["video"].pop(rec.rec_id, None)
+        STORE["video"].pop(rec.key, None)
         _store_save()
 
     if uid not in config.ADMINS and _video_used_today(uid) >= _video_limit(uid):
-        await status.edit_text(f"⛔ سقفِ روزانهٔ ساختِ ویدیو ({_video_limit(uid)} عدد) تکمیل شده است. "
-                               "لطفاً فردا دوباره تلاش کنید. (ویدیوهای ساخته‌شدهٔ قبلی همچنان رایگان از آرشیو ارسال می‌شوند.)")
+        await status.edit_text(f"🚫 سهمیه ویدیوی امروز تمام شد\n\nروزی {fa(_video_limit(uid))} ویدیو می‌توانید بسازید. "
+                               "فردا دوباره بفرستید؛ ویدیوهایی که قبلاً ساخته شده‌اند از سهمیه کم نمی‌کنند.")
         return
 
     prog, stop = _Prog(), asyncio.Event()
     prog.min_total = VIDEO_ETA_SEC
     ACTIVE_STOP[uid] = stop
     poller = asyncio.create_task(_poll(status, prog, stop))
-    work = os.path.join(config.WORK_DIR, f"{rec.rec_id}_video")
+    work = os.path.join(config.WORK_DIR, f"{rec.key}_{uid}_video")
     tmp_out = os.path.join(work, "out.mp4")
     thumb = os.path.join(work, "thumb.jpg")
     node_mp4, result, zf = None, None, None
+    vout = "full"
+    RECENT_JOBS.note(uid, rec.key, src="fresh")
     try:
         if REG is not None and should_offload(VIDEO_SEM.locked(), REG):
             node_mp4 = await _offload_video(rec, prog, stop)
         if node_mp4:
             tmp_out = result = node_mp4
+            vout = "video(node)"
         elif not stop.is_set():
             if VIDEO_SEM.locked():
                 prog.queued = True
-                prog.label = "یک ویدیوی دیگر در حال ساخت است؛ به‌نوبت شروع می‌شود."
+                prog.label = "یک ویدیوی دیگر در حال ساخت است؛ بعدش نوبت شماست."
             async with VIDEO_SEM:
                 shutil.rmtree(work, ignore_errors=True)
                 os.makedirs(work, exist_ok=True)
-                client = ConnectClient(rec.host, rec.token, proxy=config.IRAN_PROXY)
+                client = ConnectClient(rec.host, rec.token, proxy=_proxy_for(rec.host))
                 prog.set(L_FETCH, 0)
-                zf = await asyncio.to_thread(client.open_package, rec.rec_id,
-                                             lambda g, t: (_track_dl(uid, t), prog.set(L_FETCH, (g / t * 30) if t else 15)))
+                zf = await _open_package_cached(client, rec,
+                                         lambda g, t: (_track_dl(uid, t), prog.set(L_FETCH, (g / t * 30) if t else 15)))
                 prog.set(STAGE["parse"], 32)
                 sl = os.path.join(work, "pdfs")
                 pdfs = await asyncio.to_thread(download_slides, client, rec.rec_id, sl, zf, None, {".pdf"})
                 result = await asyncio.to_thread(video_mod.make_full_video, zf, work, tmp_out, 2, 4.0,
                                                  lambda s, p: prog.set(STAGE.get(s, s), 32 + p * 0.6),
                                                  pdfs or None)
-                # whiteboard / screen-share / PDF-nav-with-PDF -> real video; shared
-                # PDFs -> slideshow. No whiteboard / screen-share / renderable PDF
-                # means nothing to render (a PPT-only presentation, or an audio-only
-                # session): deliver the lecture audio as m4a instead of a blank video.
                 if result is None and pdfs:
+                    vout = "slideshow"
                     result = await asyncio.to_thread(video_mod.make_media_video, zf, work, tmp_out, pdfs, 2,
                                                      lambda s, p: prog.set(STAGE_MEDIA.get(s, s), 52 + p * 0.45))
+        RECENT_JOBS.note(uid, rec.key, builder="node" if node_mp4 else "local", out=vout)
         stop.set(); await poller
         if result is None:
-            if zf is None:      # cancelled before the local build even opened the package
+            if zf is None:
                 return
-            # no visual content -> extract the lecture audio once (kept in the cache so
-            # it survives this job's cleanup) and let the user pick the format to send.
+            RECENT_JOBS.note(uid, rec.key, out="audio-only")
             os.makedirs(config.CACHE_DIR, exist_ok=True)
-            cached = os.path.join(config.CACHE_DIR, f"{rec.rec_id}.m4a")
+            cached = os.path.join(config.CACHE_DIR, f"{rec.key}.m4a")
             cached = await asyncio.to_thread(audio_mod.extract_audio, zf, work, cached)
+            await asyncio.to_thread(_prune_audio)
             if cached and os.path.exists(cached):
                 await status.edit_text(
-                    "ℹ️ این کلاس فقط صدا داشت (وایت‌برد/اسلاید/اشتراکِ صفحه ندارد).\nفرمتِ صوتی را انتخاب کنید:",
+                    "🎧 این کلاس فقط صدا دارد\n\nبا کدام فرمت بفرستم؟",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                        InlineKeyboardButton(text="🎧 M4A", callback_data=f"aud:m4a:{rec.rec_id}"),
-                        InlineKeyboardButton(text="🎵 MP3", callback_data=f"aud:mp3:{rec.rec_id}")]]))
+                        InlineKeyboardButton(text="🎧 M4A", callback_data=f"aud:m4a:{rec.key}"),
+                        InlineKeyboardButton(text="🎵 MP3", callback_data=f"aud:mp3:{rec.key}")]]))
             else:
-                await status.edit_text("ℹ️ این کلاس محتوایی برای ارسال نداشت. (/start)")
+                await status.edit_text("ℹ️ این کلاس چیزی برای ارسال ندارد.")
             return
         if not os.path.exists(tmp_out):
             return
-        await status.edit_text("📤 در حال ذخیره و ارسال…")
+        await status.edit_text("📤 در حال ارسال…")
         os.makedirs(work, exist_ok=True)
         dur = await asyncio.to_thread(audio_mod.duration_seconds, tmp_out)
         sz = os.path.getsize(tmp_out)
-        _meta_put(rec.rec_id, date=_today_fa(), size=sz, dur=dur,
-                  chapters=await asyncio.to_thread(_video_chapters, tmp_out))
+        _meta_put(rec.key, date=_today_fa(), size=sz, dur=dur,
+                  chapters=await asyncio.to_thread(_video_chapters, tmp_out),
+                  vout=vout, vbuilder="node" if node_mp4 else "local")
         _BYTES.setdefault(uid, {})["ul"] = sz
         th = await asyncio.to_thread(_video_thumb, tmp_out, thumb)
-        fid, _ = await _archive(tmp_out, th, uid, _full_link(rec))
-        _store_put("video", rec.rec_id, fid)
+        fid, _ = await _archive(tmp_out, th, uid, _full_link(rec),
+                                _file_name(rec.key, "Class video", ".mp4"))
+        _store_put("video", rec.key, fid)
         if uid not in config.ADMINS:
             _video_inc(uid)
-        await _send_fid(m, fid, True, _caption("🎬 ویدیوی آرشیوِ کلاس", rec.rec_id, with_dur=True),
-                        markup=_report_kb(rec.rec_id))
+        sent = await _send_fid(m, fid, True, _caption("🎬 ویدیوی کلاس", rec.key, with_dur=True),
+                        markup=_report_kb(rec.key))
         _stat(uid, "videos")
-        quota = ("بدونِ محدودیت (ادمین)" if uid in config.ADMINS else
-                 f"سهمیهٔ امروز: {_video_limit(uid) - _video_used_today(uid)} از {_video_limit(uid)}")
-        await status.edit_text(f"✅ ویدیوی آرشیو ارسال شد. ({quota}) (/start)")
+        await _finish(status, 0 if sent else 1)
     finally:
         stop.set()
         if not poller.done():
@@ -1020,12 +1641,13 @@ async def do_video(m, rec, uid):
 
 @dp.message()
 async def fallback(m: Message):
-    await m.answer("برای شروع، /start را بزنید، یک گزینه انتخاب کنید و سپس لینکِ ضبط را ارسال کنید.",
+    await m.answer("🔗 لینک ضبط کلاس را بفرستید.",
                    reply_markup=MENU)
 
 async def main():
     global REG
     shutil.rmtree(config.WORK_DIR, ignore_errors=True)
+    shutil.rmtree(os.path.join(config.NODE_DIR, "jobs"), ignore_errors=True)
     if _node_should_run():
         try:
             REG = NodeRegistry(config.HEARTBEAT_TTL, config.CLAIM_TTL)

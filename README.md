@@ -44,13 +44,15 @@
 
 Study material pulled straight out of a recording's own offline package — no screen-recording, no re-uploads. Built for IAU's **Vadana** servers (every branch — `vadavc30`, `vadana14`, `vadana36`, …), but the package layout is standard Adobe Connect, so **any host works**: just paste the full recording link.
 
-- 📄 **Shared files** — the original PDF slides from the Share pod, even when the download button was off.
+- 📊 **PowerPoint** — a presentation shown in class, rebuilt slide by slide as a `.pptx`.
+- 📄 **Shared files** — the original files from the Share pod, even when the download button was off.
 - 📝 **Whiteboard → PDF** — every board page as a clean PDF, strokes smoothed. Drawings over a shared PDF keep that page behind the annotations.
 - 🎬 **Synced video** — whiteboard + screen-share + audio on one timeline.
 - 🎧 **Audio only** — visual-less sessions come back as `m4a` or `mp3`.
-- 🖼️ **Preview + details** — each file arrives with a thumbnail and a short caption (id, date, size, length).
+- 🖼️ **Preview + details** — each file arrives with a thumbnail and a short caption (class date and time, length).
 - 🤖 **Three ways to run** — a Telegram bot, an interactive CLI, and a dark desktop GUI.
-- 🇮🇷 **Runs anywhere** — locally or on an Iran server with no proxy; a reverse proxy only when hosted abroad.
+- 🇮🇷 **Runs anywhere** — locally or on an Iran server with no proxy; a reverse proxy only when hosted abroad. With a proxy set, both routes are tried at once and the one nearer to the class server wins (offline IP list, no lookup service).
+- 🌐 **Persian and English** — the bot speaks both; Persian is the default.
 
 **One recording link, three possible outputs:**
 

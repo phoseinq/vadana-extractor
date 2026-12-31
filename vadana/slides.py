@@ -52,6 +52,8 @@ def category_of(name: str) -> str:
             return cat
     return "other"
 
+MAX_FILE = 1900 * 1024 * 1024
+
 def download_slides(client: ConnectClient, rec_id: str, out_dir: str, zf=None,
                     progress=None, exts=None) -> list[str]:
     """Download every shared file of one recording into out_dir (any type, with
@@ -63,8 +65,6 @@ def download_slides(client: ConnectClient, rec_id: str, out_dir: str, zf=None,
     try:
         xml = read_member(zf, "mainstream.xml")
     except KeyError:
-        # new-style packages (2026 summer term) ship raw FLV streams with no XML
-        # manifests at all — there is no shared-file list to read, not a broken zip
         if any(n.endswith(".flv") for n in zf.namelist()):
             return []
         raise RuntimeError("mainstream.xml missing from package (unexpected layout)")
@@ -82,14 +82,21 @@ def download_slides(client: ConnectClient, rec_id: str, out_dir: str, zf=None,
             if progress:
                 progress(i, total)
             continue
-        r = client.get(f"{base}{quote(name)}?download=true", timeout=600)
-        ct = r.headers.get("content-type", "").lower()
-        ok = r.status_code == 200 and r.content and "text/html" not in ct
-        if ok:
-            path = os.path.join(out_dir, _safe_name(name))
-            with open(path, "wb") as f:
-                f.write(r.content)
+        path = os.path.join(out_dir, _safe_name(name))
+        with client.get(f"{base}{quote(name)}?download=true", timeout=(20, 180), stream=True) as r:
+            ct = r.headers.get("content-type", "").lower()
+            size = 0
+            if r.status_code == 200 and "text/html" not in ct:
+                with open(path, "wb") as f:
+                    for chunk in r.iter_content(262144):
+                        size += len(chunk)
+                        if size > MAX_FILE:
+                            break
+                        f.write(chunk)
+        if 0 < size <= MAX_FILE:
             saved.append(path)
+        elif os.path.exists(path):
+            os.remove(path)
         if progress:
             progress(i, total)
     return saved
