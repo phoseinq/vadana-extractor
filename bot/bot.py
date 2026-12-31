@@ -1691,7 +1691,9 @@ async def do_video(m, rec, uid):
             RECENT_JOBS.note(uid, rec.key, out="audio-only")
             os.makedirs(config.CACHE_DIR, exist_ok=True)
             cached = os.path.join(config.CACHE_DIR, f"{rec.key}.m4a")
-            cached = await asyncio.to_thread(audio_mod.extract_audio, zf, work, cached)
+            cached = await asyncio.to_thread(audio_mod.extract_audio, zf, work, cached, clean=True)
+            if os.path.exists(cached_mp3 := os.path.join(config.CACHE_DIR, f"{rec.key}.mp3")):
+                os.remove(cached_mp3)
             await asyncio.to_thread(_prune_audio)
             if cached and os.path.exists(cached):
                 await status.edit_text(

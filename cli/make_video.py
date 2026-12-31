@@ -80,7 +80,7 @@ def main():
         # audio-only session (no whiteboard / screen-share / slides) -> save the audio
         print("[*] no whiteboard / screen-share / slides — saving the lecture audio instead ...")
         audio_out = os.path.splitext(out)[0] + ".m4a"
-        saved = audio_mod.extract_audio(zf, work, audio_out)
+        saved = audio_mod.extract_audio(zf, work, audio_out, clean=True)
         if saved and os.path.exists(saved):
             print(f"[+] audio-only session -> {saved}")
         else:

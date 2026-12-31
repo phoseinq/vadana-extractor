@@ -11,14 +11,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image, ImageDraw
 
+from .audio import VOICE_AF
 from . import whiteboard as wb_mod
 from .whiteboard import Whiteboard, NATIVE_W, NATIVE_H
 
-DENOISE_AF = os.environ.get(
-    "AUDIO_DENOISE",
-    "highpass=f=85,afftdn=nr=12:nf=-25,lowpass=f=7500,treble=g=-8:f=5500:w=0.7,"
-    "agate=threshold=0.012:ratio=3:range=0.08:attack=5:release=120:detection=rms,"
-    "dynaudnorm=f=300:g=11:m=6:t=0.02,volume=4dB,alimiter=limit=0.95:level=0")
+DENOISE_AF = VOICE_AF
 
 def _render_workers() -> int:
     """How many processes to render frames with. RENDER_WORKERS env overrides; else

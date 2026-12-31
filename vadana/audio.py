@@ -5,6 +5,14 @@ import re
 import subprocess
 import zipfile
 
+VOICE_AF = os.environ.get(
+    "AUDIO_DENOISE",
+    "highpass=f=85,afftdn=nr=12:nf=-25,lowpass=f=8000,treble=g=-4:f=5500:w=0.7,"
+    "agate=threshold=0.012:ratio=3:range=0.08:attack=5:release=120:detection=rms,"
+    "dynaudnorm=f=300:g=11:m=6:t=0.02,acrossover=split=2600:order=4th[low][high];"
+    "[high]acompressor=threshold=0.0224:ratio=8:attack=1:release=50:knee=2:detection=rms[soft];"
+    "[low][soft]amix=inputs=2:normalize=0,volume=4dB,alimiter=limit=0.95:level=0")
+
 def ffmpeg_available() -> bool:
     try:
         subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True)
@@ -148,8 +156,10 @@ def _xml_total_seconds(zf, flv_names) -> float:
             total += float(m.group(1))
     return total
 
-def extract_audio(zf: zipfile.ZipFile, workdir: str, out_path: str, progress=None) -> str | None:
-    """Concatenate the main cameraVoip audio into out_path. progress(frac) 0..1."""
+def extract_audio(zf: zipfile.ZipFile, workdir: str, out_path: str, progress=None,
+                  clean: bool = False) -> str | None:
+    """Concatenate the main cameraVoip audio into out_path. progress(frac) 0..1.
+    clean: for listening as it is; a video cleans the voice in its own last pass."""
     segs = main_audio_segments(zf)
     if not segs:
         return None
@@ -172,11 +182,13 @@ def extract_audio(zf: zipfile.ZipFile, workdir: str, out_path: str, progress=Non
         cmd += ["-progress", "pipe:1", "-nostats"]
     for p in local:
         cmd += ["-i", p]
+    voice = VOICE_AF if clean else ""
+    tail = "," + voice if voice else ""
     if len(local) == 1:
-        cmd += ["-vn", "-c:a", "aac", "-b:a", "96k", out_path]
+        cmd += ["-vn", *(["-af", voice] if voice else []), "-c:a", "aac", "-b:a", "96k", out_path]
     else:
         streams = "".join(f"[{i}:a]" for i in range(len(local)))
-        cmd += ["-filter_complex", f"{streams}concat=n={len(local)}:v=0:a=1[a]",
+        cmd += ["-filter_complex", f"{streams}concat=n={len(local)}:v=0:a=1{tail}[a]",
                 "-map", "[a]", "-c:a", "aac", "-b:a", "96k", out_path]
 
     if progress and total > 0:

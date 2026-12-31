@@ -560,7 +560,7 @@ class App(ctk.CTk):
                 self._say("[!] ffmpeg not found — use ‘Check & install’ above."); return
             self._prog(0.3, "extracting audio…")
             m4a = os.path.join(OUT_DIR, f"{rid}.m4a")
-            if not audio_mod.extract_audio(self.zf, work, m4a):
+            if not audio_mod.extract_audio(self.zf, work, m4a, clean=True):
                 self._say("[!] no audio in this recording."); return
             if self._aud_fmt.get() == "mp3":
                 mp3 = os.path.join(OUT_DIR, f"{rid}.mp3")

@@ -100,7 +100,7 @@ def run(rec):
                 fmt = input("  format — [1] m4a   [2] mp3 ?  ").strip()
                 m4a = os.path.join(OUT, f"{rec.rec_id}.m4a")
                 print(c("[*] extracting audio …", "93"))
-                if not audio_mod.extract_audio(zf, work, m4a):
+                if not audio_mod.extract_audio(zf, work, m4a, clean=True):
                     print(c("[!] no audio in this recording.", "91")); continue
                 if fmt == "2":
                     mp3 = os.path.join(OUT, f"{rec.rec_id}.mp3")
