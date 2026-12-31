@@ -53,6 +53,10 @@ def init(path: str) -> None:
     for col in ("dl_bytes", "ul_bytes", "secs"):
         if col not in cols:
             _conn.execute(f"ALTER TABLE links ADD COLUMN {col} INTEGER DEFAULT 0")
+    have = [r[1] for r in _conn.execute("PRAGMA table_info(classes)").fetchall()]
+    for col in ("field", "subject", "why"):
+        if col not in have:
+            _conn.execute(f"ALTER TABLE classes ADD COLUMN {col} TEXT")
     _conn.commit()
     if fresh:
         try:
@@ -100,13 +104,34 @@ def put_class(key: str, host: str, rec_id: str, title: str = "", course: str = "
     """What a class is about, as far as its title and file names tell; keeps older facts."""
     with _lock:
         _conn.execute(
-            "INSERT INTO classes VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET "
+            "INSERT INTO classes(key,host,rec_id,title,course,files,at,ts) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET "
             "title=COALESCE(NULLIF(excluded.title,''),title), "
             "course=COALESCE(NULLIF(excluded.course,''),course), "
             "files=CASE WHEN excluded.files='[]' THEN files ELSE excluded.files END, "
             "at=COALESCE(excluded.at,at), ts=excluded.ts",
             (key, host, rec_id, title or "", course or "",
              json.dumps(files or [], ensure_ascii=False), at, int(time.time())))
+        _conn.commit()
+
+def class_subject(key: str) -> tuple[str, str] | None:
+    """(field, subject) of a class; else that of the other sessions of its course code."""
+    with _lock:
+        r = _conn.execute("SELECT field,subject,course FROM classes WHERE key=?", (key,)).fetchone()
+        if r and not r[1] and r[2]:
+            same = _conn.execute("SELECT DISTINCT field,subject FROM classes WHERE course=? "
+                                 "AND subject<>''", (r[2],)).fetchall()
+            r = same[0] if len(same) == 1 else None
+    return (r[0], r[1]) if r and r[1] else None
+
+def class_files(key: str) -> tuple[str, list]:
+    with _lock:
+        r = _conn.execute("SELECT title,files FROM classes WHERE key=?", (key,)).fetchone()
+    return (r[0] or "", json.loads(r[1] or "[]")) if r else ("", [])
+
+def set_subject(key: str, field: str, subject: str) -> None:
+    with _lock:
+        _conn.execute("UPDATE classes SET field=?, subject=?, why='files' "
+                      "WHERE key=? AND COALESCE(subject,'')=''", (field, subject, key))
         _conn.commit()
 
 def set_ban(uid: int, banned: bool) -> None:

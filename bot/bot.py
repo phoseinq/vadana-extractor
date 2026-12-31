@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import sys
 import time
 import traceback
@@ -32,7 +33,7 @@ from aiogram.types import (
     InlineKeyboardMarkup, InlineKeyboardButton,
 )
 
-from bot import config, node_ca, db, panel, broadcast
+from bot import config, node_ca, db, panel, broadcast, subjects
 from bot.lang import CURRENT_USER
 from bot.skin import Skin, fa
 from bot.nodes import NodeRegistry, should_offload, resolve_enabled
@@ -564,6 +565,27 @@ def _retry_pop(uid):
     if STORE.get("retry", {}).pop(str(uid), None) is not None:
         _store_save()
 
+def _learn_subject(key, pdfs=()) -> None:
+    """Work out the course of a class once: from names, then from the given PDFs."""
+    if db.class_subject(key):
+        return
+    title, files = db.class_files(key)
+    names = [title, *files, *(os.path.basename(p) for p in pdfs)]
+    got = subjects.subject_of(names, [subjects.pdf_text(p) for p in pdfs])
+    if got:
+        db.set_subject(key, *got)
+
+def _learn_from_bundle(key, pkg_path) -> None:
+    """The same for a job that goes to a node: its PDFs are in the bundle."""
+    if db.class_subject(key):
+        return
+    with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(pkg_path) as z:
+        _learn_subject(key, [z.extract(n, tmp) for n in z.namelist() if n.startswith("_pdfs/")])
+
+def _tags(key) -> str:
+    got = _db_try(db.class_subject, key)
+    return subjects.tags(*got) if got else ""
+
 def _caption(title, rec_id, *, with_dur=False) -> str:
     meta = STORE.get("meta", {}).get(rec_id, {})
     lines = [title]
@@ -573,6 +595,8 @@ def _caption(title, rec_id, *, with_dur=False) -> str:
         lines.append(_when(rec_id))
     if with_dur and meta.get("dur"):
         lines.append(f"🕓 {_hms_fa(meta['dur'])}")
+    if with_dur and _tags(rec_id):
+        lines.append(_tags(rec_id))
     if with_dur and meta.get("chapters"):
         lines += _chapter_lines(meta["chapters"], 1000 - len("\n".join(lines)))
     return "\n".join(lines)
@@ -1155,6 +1179,7 @@ async def _run_analyze(m, rec, uid, log_id=None):
         about = STORE["meta"].get(rec.key, {})
         _db_try(db.put_class, rec.key, rec.host, rec.rec_id, about.get("name", ""),
                 about.get("course", ""), caps.get("names"), about.get("at"))
+        _db_try(_learn_subject, rec.key)
         _db_try(db.link_result, log_id, "ok " + rec.key)
         kb = _caps_keyboard(rec.key, caps, uid)
         if not kb.inline_keyboard:
@@ -1555,6 +1580,7 @@ async def _offload_video(rec, prog, stop):
     data = await _fetch_package(client, rec,
                                 lambda g, t: prog.set(L_FETCH, (g / t * 25) if t else 12))
     await asyncio.to_thread(build_job_bundle, pkg_path, data, client, rec.rec_id)
+    await asyncio.to_thread(_db_try, _learn_from_bundle, rec.key, pkg_path)
     ev = asyncio.Event()
     NODE_EVENTS[job_id] = ev
     REG.enqueue(job_id, pkg_path, rec.key)
@@ -1649,6 +1675,7 @@ async def do_video(m, rec, uid):
                 prog.set(STAGE["parse"], 32)
                 sl = os.path.join(work, "pdfs")
                 pdfs = await asyncio.to_thread(download_slides, client, rec.rec_id, sl, zf, None, {".pdf"})
+                await asyncio.to_thread(_db_try, _learn_subject, rec.key, pdfs or ())
                 result = await asyncio.to_thread(video_mod.make_full_video, zf, work, tmp_out, 2, 4.0,
                                                  lambda s, p: prog.set(STAGE.get(s, s), 32 + p * 0.6),
                                                  pdfs or None)
@@ -1688,7 +1715,7 @@ async def do_video(m, rec, uid):
         th = await asyncio.to_thread(_video_thumb, tmp_out, thumb)
         fid, _ = await _archive(tmp_out, th, uid, _full_link(rec),
                                 _file_name(rec.key, "Class video", ".mp4"),
-                                _took(uid, "نود" if node_mp4 else "سرور"))
+                                " · ".join(x for x in (_took(uid, "نود" if node_mp4 else "سرور"), _tags(rec.key)) if x))
         _look_done("video", rec.key)
         _store_put("video", rec.key, fid)
         if uid not in config.ADMINS:
