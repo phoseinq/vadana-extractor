@@ -412,7 +412,7 @@ def _capabilities(zf: zipfile.ZipFile) -> dict:
         "files": bool(shared),
         "names": sorted({name for _, name in shared} | {p.name for p in pres if p.name}),
         "video": bool(has_audio and (has_visual or not d["has_indexstream"])),
-        "audio": has_audio,
+        "audio": bool(audio_mod.main_audio_segments(zf)),
         "title": (pres[0].name if pres else None),
         "class_sec": d.get("class_sec"),
     }
@@ -511,6 +511,8 @@ def _caps_keyboard(rec_id: str, caps: dict, uid: int) -> InlineKeyboardMarkup:
     btns = [InlineKeyboardButton(text=t, callback_data=f"act:{k}:{rec_id}",
                                  style="success" if k in ("ppt", "wb") else "primary")
             for k, t, ok in have if ok]
+    if caps["audio"] and not (caps["video"] and _video_allowed(uid)):
+        btns.append(InlineKeyboardButton(text="🎧 صدا", callback_data=f"act:audio:{rec_id}", style="primary"))
     return InlineKeyboardMarkup(inline_keyboard=[btns[i:i + 2] for i in range(0, len(btns), 2)])
 
 def _caps_text(caps: dict, key: str) -> str:
@@ -1183,7 +1185,8 @@ async def _run_analyze(m, rec, uid, log_id=None):
         _db_try(db.link_result, log_id, "ok " + rec.key)
         kb = _caps_keyboard(rec.key, caps, uid)
         if not kb.inline_keyboard:
-            await status.edit_text("ℹ️ این کلاس چیزی برای دانلود ندارد.")
+            await status.edit_text("ℹ️ این کلاس چیزی برای دانلود ندارد.\n\n"
+                                   "موقع ضبط نه صدایی ثبت شده، نه تخته یا فایلی.")
             return
         await status.edit_text(_caps_text(caps, rec.key), reply_markup=kb)
     except asyncio.CancelledError:
@@ -1262,6 +1265,8 @@ async def _run_job(m, rec, mode, uid):
             await do_whiteboard(m, rec, uid)
         elif mode == "ppt":
             await do_ppt(m, rec, uid)
+        elif mode == "audio":
+            await do_audio(m, rec, uid)
         else:
             await do_files(m, rec, USER_FILETYPE.get(uid, "all"), uid)
         ok = True
@@ -1616,6 +1621,51 @@ def _prune_audio(cap=10 * 1024 ** 3):
         if total > cap:
             os.remove(e.path)
 
+async def _offer_audio(status, rec, zf, work):
+    """Pull the voice out once (it stays in the cache) and let the user pick the format."""
+    os.makedirs(config.CACHE_DIR, exist_ok=True)
+    cached = os.path.join(config.CACHE_DIR, f"{rec.key}.m4a")
+    cached = await asyncio.to_thread(audio_mod.extract_audio, zf, work, cached, clean=True)
+    if os.path.exists(cached_mp3 := os.path.join(config.CACHE_DIR, f"{rec.key}.mp3")):
+        os.remove(cached_mp3)
+    await asyncio.to_thread(_prune_audio)
+    if not (cached and os.path.exists(cached)):
+        await status.edit_text("ℹ️ این کلاس چیزی برای ارسال ندارد.")
+        return
+    secs = await asyncio.to_thread(audio_mod.duration_seconds, cached)
+    await status.edit_text(
+        f"🎧 این کلاس فقط صدا دارد\n⏱ طول صدا: {_hms_fa(max(60, secs))}\n\nبا کدام فرمت بفرستم؟",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🎧 M4A", callback_data=f"aud:m4a:{rec.key}"),
+            InlineKeyboardButton(text="🎵 MP3", callback_data=f"aud:mp3:{rec.key}")]]))
+
+async def do_audio(m, rec, uid):
+    status = await m.reply("🔎 در حال بررسی…")
+    ACTIVE_STATUS[uid] = status
+    prog, stop = _Prog(), asyncio.Event()
+    if SLIDES_SEM.locked():
+        prog.queued = True
+        prog.label = "یک کلاس دیگر در حال دریافت است؛ بعدش نوبت شماست."
+    ACTIVE_STOP[uid] = stop
+    poller = asyncio.create_task(_poll(status, prog, stop))
+    work = os.path.join(config.WORK_DIR, f"{rec.key}_{uid}_audio")
+    RECENT_JOBS.note(uid, rec.key, src="fresh", builder="local", out="audio-only")
+    try:
+        async with SLIDES_SEM:
+            shutil.rmtree(work, ignore_errors=True)
+            client = ConnectClient(rec.host, rec.token, proxy=_proxy_for(rec.host))
+            prog.set(L_FETCH, 0)
+            zf = await _open_package_cached(client, rec,
+                                     lambda g, t: (_track_dl(uid, t), prog.set(L_FETCH, (g / t * 60) if t else 30)))
+            prog.set(STAGE["audio"], 65)
+            stop.set(); await poller
+            await _offer_audio(status, rec, zf, work)
+    finally:
+        stop.set()
+        if not poller.done():
+            await poller
+        shutil.rmtree(work, ignore_errors=True)
+
 async def do_video(m, rec, uid):
     status = await m.reply("🔎 در حال بررسی…")
     ACTIVE_STATUS[uid] = status
@@ -1689,20 +1739,7 @@ async def do_video(m, rec, uid):
             if zf is None:
                 return
             RECENT_JOBS.note(uid, rec.key, out="audio-only")
-            os.makedirs(config.CACHE_DIR, exist_ok=True)
-            cached = os.path.join(config.CACHE_DIR, f"{rec.key}.m4a")
-            cached = await asyncio.to_thread(audio_mod.extract_audio, zf, work, cached, clean=True)
-            if os.path.exists(cached_mp3 := os.path.join(config.CACHE_DIR, f"{rec.key}.mp3")):
-                os.remove(cached_mp3)
-            await asyncio.to_thread(_prune_audio)
-            if cached and os.path.exists(cached):
-                await status.edit_text(
-                    "🎧 این کلاس فقط صدا دارد\n\nبا کدام فرمت بفرستم؟",
-                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                        InlineKeyboardButton(text="🎧 M4A", callback_data=f"aud:m4a:{rec.key}"),
-                        InlineKeyboardButton(text="🎵 MP3", callback_data=f"aud:mp3:{rec.key}")]]))
-            else:
-                await status.edit_text("ℹ️ این کلاس چیزی برای ارسال ندارد.")
+            await _offer_audio(status, rec, zf, work)
             return
         if not os.path.exists(tmp_out):
             return
