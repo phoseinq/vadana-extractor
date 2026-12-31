@@ -44,7 +44,7 @@ from bot.reports import (PendingReports, RecentJobs, PackageKeeper,
 from vadana.connect import (parse_recording_url, ConnectClient, Recording,
                             is_valid_recording, resolve_room_recording,
                             resolves_public, check_package)
-from vadana.slides import download_slides, category_of, find_shared_files, find_shared_videos
+from vadana.slides import download_slides, category_of, find_shared_files, find_shared_videos, shown_names
 from vadana import audio as audio_mod
 from vadana import geo
 from vadana import diagnose as diag_mod
@@ -218,6 +218,7 @@ STAGE = {
 STAGE_MEDIA = dict(STAGE, render="📊 در حال آماده‌سازی اسلایدها…")
 L_FETCH = "📥 در حال دریافت کلاس…"
 L_CLIP = "📥 در حال دریافت ویدیوی استاد…"
+L_SHRINK = "🎬 در حال سبک کردن ویدیو…"
 L_WB_RENDER = "📝 در حال آماده‌سازی صفحات وایت‌برد…"
 L_PREP = "📄 در حال آماده‌سازی فایل‌ها…"
 
@@ -399,6 +400,25 @@ async def _open_package_cached(client, rec, progress) -> zipfile.ZipFile:
             log.warning("cached package unreadable, refetching [rec=%s]", rec.key)
     return await _open_package(client, rec, progress)
 
+_CHAT_RE = re.compile(r"CDATA\[sendMessage\w*\]\](?:(?!</Message>).)*?<text><!\[CDATA\[(.*?)\]\]>", re.S)
+
+def _inside(zf, av_sec) -> list:
+    """What a class with nothing to download still holds, one line each; [] when truly empty."""
+    lines = []
+    try:
+        shown = shown_names(zf.read("mainstream.xml").decode("utf-8", "replace"))
+        chat = sum(bool(re.sub(r"<[^>]*>|&nbsp;", "", t).strip()) for n in zf.namelist()
+                   if re.fullmatch(r"ftchat\d+\.xml", n)
+                   for t in _CHAT_RE.findall(zf.read(n).decode("utf-8", "replace")))
+    except Exception:
+        shown, chat = [], 0
+    lines += [f"📎 {n[:80]}" for n in shown[:5]]
+    if av_sec and av_sec >= 1:
+        lines.append(f"🎧 صدا: {fa(int(av_sec))} ثانیه" if av_sec < 60 else f"🎧 صدا: {_hms_fa(av_sec)}")
+    if chat:
+        lines.append(f"💬 گفت‌وگو: {fa(chat)} پیام")
+    return lines
+
 def _capabilities(zf: zipfile.ZipFile) -> dict:
     d = diag_mod.diagnose(zf)
     pres = pres_mod.presentations_in_package(zf)
@@ -419,6 +439,7 @@ def _capabilities(zf: zipfile.ZipFile) -> dict:
         "audio": bool(audio_mod.main_audio_segments(zf)),
         "title": (pres[0].name if pres else None),
         "class_sec": d.get("class_sec"),
+        "inside": lambda: _inside(zf, d.get("av_sec")),
     }
 
 _ROUTES: dict[str, tuple] = {}
@@ -1190,8 +1211,9 @@ async def _run_analyze(m, rec, uid, log_id=None):
         _db_try(db.link_result, log_id, "ok " + rec.key)
         kb = _caps_keyboard(rec.key, caps, uid)
         if not kb.inline_keyboard:
-            await status.edit_text("ℹ️ این کلاس چیزی برای دانلود ندارد.\n\n"
-                                   "موقع ضبط نه صدایی ثبت شده، نه تخته یا فایلی.")
+            inside = await asyncio.to_thread(caps["inside"])
+            await status.edit_text("ℹ️ این کلاس چیزی برای دانلود ندارد."
+                                   + ("\n\nدر این کلاس فقط این‌ها هست:\n" + "\n".join(inside) if inside else ""))
             return
         await status.edit_text(_caps_text(caps, rec.key), reply_markup=kb)
     except asyncio.CancelledError:
@@ -1690,12 +1712,20 @@ async def do_clip(m, rec, uid):
                     if stop.is_set():
                         raise RuntimeError("cancelled")
                     _track_dl(uid, got)
-                    prog.set(L_CLIP, (at + got / total * 0.85) / len(clips) * 100)
+                    prog.set(L_CLIP, (at + got / total * 0.6) / len(clips) * 100)
+
+                def lighter(done, at=i):
+                    if stop.is_set():
+                        raise RuntimeError("cancelled")
+                    prog.set(L_SHRINK, (at + 0.6 + done * 0.3) / len(clips) * 100)
                 try:
                     path = await asyncio.to_thread(client.download_shared_video, cid,
                                                    os.path.join(work, "in.mp4"), step)
-                    prog.set("📤 در حال ارسال…", (i + 0.9) / len(clips) * 100)
-                    path = await asyncio.to_thread(_fast_start, path, os.path.join(work, "clip.mp4"))
+                    small = await asyncio.to_thread(video_mod.shrink, path, os.path.join(work, "small.mp4"), lighter)
+                    prog.set("📤 در حال ارسال…", (i + 0.92) / len(clips) * 100)
+                    if small == path:
+                        small = await asyncio.to_thread(_fast_start, path, os.path.join(work, "clip.mp4"))
+                    path = small
                     thumb = await asyncio.to_thread(_video_thumb, path, os.path.join(work, "t.jpg"))
                     _BYTES.setdefault(uid, {})["ul"] = os.path.getsize(path)
                     name = _file_name(rec.key, "Shared video" + (f" {i + 1}" if len(clips) > 1 else ""), ".mp4")

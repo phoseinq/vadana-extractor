@@ -5,8 +5,8 @@ import zipfile
 import pytest
 import requests
 
-from vadana import connect
-from vadana.slides import find_shared_videos
+from vadana import connect, video
+from vadana.slides import find_shared_videos, shown_names
 
 VIDEO = bytes(range(256)) * 4000
 
@@ -82,3 +82,40 @@ def test_too_big_is_refused_before_download(monkeypatch, tmp_path):
     monkeypatch.setattr(connect, "MAX_SHARED_VIDEO", 1000)
     with pytest.raises(RuntimeError, match="too large"):
         c.download_shared_video("pabc1", str(tmp_path / "a.mp4"))
+
+
+def test_the_same_file_played_twice_is_one_video():
+    def shown(folder, source):
+        return (f"<documentDescriptor><fileSize><![CDATA[900]]></fileSize><originatingSco><![CDATA[{source}]]>"
+                f"</originatingSco><registerContentUrl><![CDATA[/{folder}/]]></registerContentUrl>"
+                "<theName><![CDATA[talk.mp4]]></theName><theType><![CDATA[mp4]]></theType></documentDescriptor>")
+    xml = shown("pone", 7) + shown("ptwo", 7) + shown("pthree", 8)
+    assert find_shared_videos(xml) == ["pone", "pthree"]
+    assert shown_names(xml) == ["talk.mp4"]
+    assert shown_names(xml.replace("talk", "  . ")) == []
+
+
+def _shrink(monkeypatch, tmp_path, new_size, likeness):
+    src, out = tmp_path / "a.mp4", tmp_path / "b.mp4"
+    src.write_bytes(b"x" * 1000)
+
+    class Encoder:
+        stdout = ["out_time_us=5000000\n"]
+
+        def __init__(self, cmd, **kw):
+            out.write_bytes(b"x" * new_size)
+
+        def wait(self):
+            return 0
+        poll = wait
+    monkeypatch.setattr(video, "SHRINK_FROM", 10)
+    monkeypatch.setattr(video.subprocess, "Popen", Encoder)
+    monkeypatch.setattr(video, "audio_seconds", lambda p: 10.0)
+    monkeypatch.setattr(video, "_ssim", lambda a, b, at: likeness)
+    seen = []
+    return video.shrink(str(src), str(out), seen.append) == str(out), seen
+
+
+@pytest.mark.parametrize("size,likeness,taken", [(200, 0.998, True), (900, 0.998, False), (200, 0.95, False)])
+def test_a_lighter_copy_is_used_only_when_it_is_faithful(monkeypatch, tmp_path, size, likeness, taken):
+    assert _shrink(monkeypatch, tmp_path, size, likeness) == (taken, [0.5])

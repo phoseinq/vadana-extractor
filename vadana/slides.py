@@ -32,18 +32,26 @@ def find_shared_files(mainstream_xml: str) -> list[tuple[str, str]]:
     return out
 
 _DESCRIPTOR_RE = re.compile(r"<documentDescriptor>(.*?)</documentDescriptor>", re.S)
-_FIELD_RE = re.compile(r"<(theType|registerContentUrl)><!\[CDATA\[([^\]]+)\]\]>")
+_FIELD_RE = re.compile(r"<(theType|theName|registerContentUrl|originatingSco|fileSize)><!\[CDATA\[([^\]]+)\]\]>")
 
 def find_shared_videos(mainstream_xml: str) -> list[str]:
     """Content ids of the video files the presenter played in the class. They have no
-    downloadUrl and are not in the package; their own folder holds them."""
-    out: list[str] = []
+    downloadUrl and are not in the package; their own folder holds them. Played again,
+    the same file gets a new id, so the source and size tell it apart."""
+    out: dict = {}
     for block in _DESCRIPTOR_RE.findall(mainstream_xml):
         d = dict(_FIELD_RE.findall(block))
         cid = d.get("registerContentUrl", "").strip("/")
-        if d.get("theType") == "mp4" and re.fullmatch(r"[a-z0-9]+", cid) and cid not in out:
-            out.append(cid)
-    return out
+        if d.get("theType") == "mp4" and re.fullmatch(r"[a-z0-9]+", cid) and cid not in out.values():
+            source = d.get("originatingSco")
+            out.setdefault((source, d.get("fileSize")) if source else cid, cid)
+    return list(out.values())
+
+def shown_names(mainstream_xml: str) -> list[str]:
+    """Names of everything the presenter put on the screen, first shown first."""
+    names = (dict(_FIELD_RE.findall(b)).get("theName", "").strip()
+             for b in _DESCRIPTOR_RE.findall(mainstream_xml))
+    return list(dict.fromkeys(n for n in names if len(re.sub(r"[\W_]", "", os.path.splitext(n)[0])) >= 2))
 
 def _safe_name(name: str) -> str:
     """Filename safe to join onto an output dir — strips any directory part and

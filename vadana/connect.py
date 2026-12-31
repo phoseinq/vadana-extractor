@@ -38,6 +38,7 @@ MAX_PACKAGE = 900 * 1024 * 1024
 MAX_UNPACKED = 6 * 1024 ** 3
 CONNECT_S = 5
 PARTS, PARALLEL_FROM = 4, 6 * 1024 * 1024
+VIDEO_PARTS = 8
 MAX_SHARED_VIDEO = 1900 * 1024 * 1024
 DISK_SPARE = 1024 ** 3
 MAX_XML = 300 * 1024 * 1024
@@ -252,7 +253,7 @@ class ConnectClient:
         if shutil.disk_usage(os.path.dirname(os.path.abspath(out_path))).free < 2 * total + DISK_SPARE:
             raise RuntimeError("no room for the shared video")
         packed = out_path + ".zip"
-        got, stopped, step = {}, threading.Event(), -(-total // PARTS)
+        got, stopped, step = {}, threading.Event(), -(-total // VIDEO_PARTS)
 
         def piece(first):
             size, idle = min(total - first, step), 0
@@ -283,7 +284,7 @@ class ConnectClient:
         try:
             with open(packed, "wb") as f:
                 f.truncate(total)
-            with ThreadPoolExecutor(PARTS) as pool:
+            with ThreadPoolExecutor(VIDEO_PARTS) as pool:
                 jobs = [pool.submit(piece, i) for i in range(0, total, step)]
                 try:
                     while True:

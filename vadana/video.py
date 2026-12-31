@@ -5,17 +5,55 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image, ImageDraw
 
-from .audio import VOICE_AF
+from .audio import VOICE_AF, duration_seconds as audio_seconds
 from . import whiteboard as wb_mod
 from .whiteboard import Whiteboard, NATIVE_W, NATIVE_H
 
 DENOISE_AF = VOICE_AF
+
+SHRINK_FROM = 60 * 1024 * 1024
+
+def _ssim(a: str, b: str, at: float) -> float:
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-ss", f"{at:.2f}", "-t", "4", "-i", a, "-ss", f"{at:.2f}", "-t", "4",
+                        "-i", b, "-lavfi", "[0:v]settb=1/1000[x];[1:v]settb=1/1000[y];[x][y]ssim", "-an", "-f", "null", "-"],
+                       capture_output=True, text=True, timeout=300)
+    m = re.search(r"All:([\d.]+)", r.stderr)
+    return float(m[1]) if m else 0.0
+
+def shrink(src: str, out: str, progress=None) -> str:
+    """A lighter copy that looks the same (same size, frames and sound), or src itself
+    when there is little to win or the copy is not a faithful one.
+    progress(0..1) may raise to stop the work."""
+    if os.path.getsize(src) < SHRINK_FROM:
+        return src
+    secs = audio_seconds(src)
+    if not secs:
+        return src
+    cmd = ["nice", "-n", "10"] if shutil.which("nice") else []
+    cmd += ["ffmpeg", "-y", "-loglevel", "error", "-progress", "pipe:1", "-nostats", "-i", src,
+            "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+            "-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-c:a", "copy", "-movflags", "+faststart", out]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    try:
+        for line in proc.stdout:
+            if progress and line.startswith("out_time_us=") and line[12:].strip().isdigit():
+                progress(min(1.0, int(line[12:]) / 1e6 / secs))
+        ok = proc.wait() == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    if (ok and os.path.getsize(out) < 0.85 * os.path.getsize(src) and abs(audio_seconds(out) - secs) < 2
+            and min(_ssim(out, src, secs * at) for at in (0.1, 0.5, 0.9)) >= 0.985):
+        return out
+    return src
 
 def _render_workers() -> int:
     """How many processes to render frames with. RENDER_WORKERS env overrides; else
